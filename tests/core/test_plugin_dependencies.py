@@ -218,7 +218,7 @@ async def test_last_success_precedes_official_without_duplicates(monkeypatch, tm
     from app.core import Config
     from app.plugin.package_indexes import DEFAULT_MIRRORS, OFFICIAL_MIRROR
 
-    monkeypatch.setattr(Config, "data_path", tmp_path / "data")
+    monkeypatch.setattr(Config, "cache_path", tmp_path / "cache")
     assert ops.candidates()[0] == OFFICIAL_MIRROR
     mirror = "https://mirrors.aliyun.com/pypi/simple/"
     await ops.mark_ok(mirror)
