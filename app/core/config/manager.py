@@ -1365,8 +1365,7 @@ class AppConfig:
 
         logger.info(f"更新调度队列配置: {queue_id}")
 
-        queue_uid = uuid.UUID(queue_id)
-        queue = self.QueueConfig[queue_uid]
+        queue = self._require_queue(queue_id)
         async with config_manager.transaction():
             was_cycle_enabled = queue.Info.CycleEnabled
             patch = type(queue).model_validate(data)
@@ -1501,15 +1500,15 @@ class AppConfig:
 
         logger.info(f"{queue_id} 添加队列项配置")
 
-        queue_uid = uuid.UUID(queue_id)
+        queue = self._require_queue(queue_id)
 
         if payload:
             script_id = QueueItem.model_validate(payload).Info.ScriptId
             if script_id != "-":
                 self.require_script(script_id)
-        uid = self.QueueConfig[queue_uid].QueueItem.add(QueueItem, payload=payload)
-        await self.QueueConfig[queue_uid].QueueItem.commit()
-        config = self.QueueConfig[queue_uid].QueueItem[uid]
+        uid = queue.QueueItem.add(QueueItem, payload=payload)
+        await queue.QueueItem.commit()
+        config = queue.QueueItem[uid]
 
         return uid, config
 
@@ -1525,10 +1524,12 @@ class AppConfig:
 
         logger.info(f"{queue_id} 更新队列项配置: {queue_item_id}")
 
-        queue_uid = uuid.UUID(queue_id)
+        queue = self._require_queue(queue_id)
         queue_item_uid = uuid.UUID(queue_item_id)
         async with config_manager.transaction():
-            item = self.QueueConfig[queue_uid].QueueItem[queue_item_uid]
+            item = queue.QueueItem.get(queue_item_uid)
+            if item is None:
+                raise QueueItemNotFoundError("队列项不存在或已删除，请刷新列表")
             if (
                 expected_script_id is not None
                 and str(item.Info.ScriptId) != expected_script_id
@@ -1565,23 +1566,27 @@ class AppConfig:
 
         logger.info(f"{queue_id} 删除队列项配置: {queue_item_id}")
 
-        queue_uid = uuid.UUID(queue_id)
+        queue = self._require_queue(queue_id)
         queue_item_uid = uuid.UUID(queue_item_id)
+        if queue.QueueItem.get(queue_item_uid) is None:
+            raise QueueItemNotFoundError("队列项不存在或已删除，请刷新列表")
 
-        self.QueueConfig[queue_uid].QueueItem.remove(queue_item_uid)
-        await self.QueueConfig[queue_uid].QueueItem.commit()
+        queue.QueueItem.remove(queue_item_uid)
+        await queue.QueueItem.commit()
 
     async def reorder_queue_item(self, queue_id: str, index_list: list[str]) -> None:
         """重新排序队列项"""
 
         logger.info(f"{queue_id} 重新排序队列项: {index_list}")
 
-        queue_uid = uuid.UUID(queue_id)
+        queue = self._require_queue(queue_id)
+        uids = list(map(uuid.UUID, index_list))
+        for uid in uids:
+            if queue.QueueItem.get(uid) is None:
+                raise QueueItemNotFoundError("队列项不存在或已删除，请刷新列表")
 
-        self.QueueConfig[queue_uid].QueueItem.set_order(
-            list(map(uuid.UUID, index_list))
-        )
-        await self.QueueConfig[queue_uid].QueueItem.commit()
+        queue.QueueItem.set_order(uids)
+        await queue.QueueItem.commit()
 
     async def get_tools(self) -> Dict[str, Any]:
         """获取工具设置"""

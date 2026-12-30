@@ -1,7 +1,7 @@
 import { useConfigLoader, type ConfigSnapshot } from '@/core/config/configUiSync'
 import { Service } from '@/api'
 import { ref, watch } from 'vue'
-import { inDisplayOrder } from './scriptOrder'
+import { applyDisplayOrder, resetDisplayOrder } from './scriptOrder'
 import { restoreScriptListScroll } from '@/modules/scripts/scriptListScroll'
 import { fetchPluginScriptTypes } from '@/core/plugins/usePluginScriptTypes'
 import type { PluginScriptTypes } from '@/core/plugins/pluginScriptTypes'
@@ -20,6 +20,7 @@ const logger = window.electronAPI.getLogger('脚本列表')
 export function useScriptList({ rememberScroll = false } = {}) {
   const { getScripts, loading, error: requestError } = useScriptApi()
   const error = ref<string | null>(null)
+  const orderCorrupted = ref(false)
   const scripts = ref<ScriptListItem[]>([])
   const loadedOnce = ref(false)
   if (rememberScroll) {
@@ -89,10 +90,22 @@ export function useScriptList({ rememberScroll = false } = {}) {
     }
   }
 
+  const resetScriptOrder = () => {
+    resetDisplayOrder()
+    orderCorrupted.value = false
+  }
+
   const loadScripts = useConfigLoader(['config', 'script-list'], async read => {
     try {
       const result = await getScriptsWithUsers(read)
-      if (!error.value) scripts.value = inDisplayOrder(result)
+      if (!error.value) {
+        const ordered = applyDisplayOrder(result)
+        scripts.value = ordered.items
+        orderCorrupted.value = ordered.corrupted
+        if (ordered.corrupted) {
+          logger.warn('本地托管排序数据无效，已回退为后端顺序')
+        }
+      }
     } catch (failure) {
       const errorMsg = getApiErrorMessage(failure, t('core.apiErrors.scriptListFailed'))
       logger.error(`加载脚本列表失败: ${errorMsg}`)
@@ -103,5 +116,14 @@ export function useScriptList({ rememberScroll = false } = {}) {
     }
   })
 
-  return { scripts, loadedOnce, loadScripts, getScriptUsers, loading, error }
+  return {
+    scripts,
+    loadedOnce,
+    loadScripts,
+    getScriptUsers,
+    loading,
+    error,
+    orderCorrupted,
+    resetScriptOrder,
+  }
 }

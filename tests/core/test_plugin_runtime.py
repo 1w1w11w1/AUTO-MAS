@@ -395,7 +395,91 @@ async def test_runtime_removal_preserves_settings(isolated_app_paths, monkeypatc
 
 @pytest.mark.asyncio
 async def test_direct_install_commands_cannot_change_running_environment():
-    with pytest.raises(ValueError, match="Runtime"):
-        await PluginMeta.on_install(None)
-    with pytest.raises(ValueError, match="Runtime"):
-        await PluginRecord.on_uninstall(None)
+    from app.config.core.manager import TriggerUnavailable
+
+    assert not hasattr(PluginMeta, "on_install")
+    assert not hasattr(PluginRecord, "on_uninstall")
+    assert not hasattr(PluginRecord, "on_reload")
+    record = PluginRecord.build()
+    meta = PluginMeta.build()
+    await record.activate()
+    await meta.activate()
+    for entry, field in (
+        (meta, "install"),
+        (record, "uninstall"),
+        (record, "reload"),
+    ):
+        with pytest.raises(TriggerUnavailable, match="trigger_field_not_found"):
+            config_manager.submit_trigger(entry, group="info", field=field, value=True)
+
+
+@pytest.mark.asyncio
+async def test_disabled_plugin_top_level_code_not_executed_on_startup(
+    isolated_app_paths, monkeypatch, tmp_path
+):
+    """启动期在 load() 导入顶层模块前排除停用插件，确保停用插件顶层代码 0 执行。"""
+    from app.plugin.runtime import discover
+
+    config = isolated_app_paths
+    sentinel = tmp_path / "imported.flag"
+    site = tmp_path / "site"
+    pkg = site / "disabled_probe"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('ran', encoding='utf-8')\n"
+        "from auto_mas_core import BasePlugin\n"
+        "class Probe(BasePlugin): pass\n"
+        "PLUGIN = Probe\n",
+        encoding="utf-8",
+    )
+    info = site / "disabled_probe-1.0.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        "Metadata-Version: 2.1\n"
+        "Name: disabled-probe\n"
+        "Version: 1.0.0\n"
+        "Keywords: auto-mas-plugin,auto-mas-id:disabled_probe\n\n",
+        encoding="utf-8",
+    )
+    (info / "top_level.txt").write_text("disabled_probe\n", encoding="utf-8")
+
+    registry = PluginRegistryCollection.build([PluginRecord])
+    catalog = ConfigCollection[PluginMeta].build([PluginMeta])
+    await registry.activate()
+    await catalog.activate()
+    registry.add(
+        PluginRecord,
+        payload={
+            "info": {
+                "plugin_name": "disabled_probe",
+                "package_name": "disabled-probe",
+                "import_name": "disabled_probe",
+                "source": "installed",
+                "version": "1.0.0",
+                "enabled": False,
+                "auto_registered": False,
+                "state": "enabled",
+            }
+        },
+    )
+    await registry.commit()
+    monkeypatch.setattr(config, "plugin_registry", registry)
+    monkeypatch.setattr(config, "plugin_catalog", catalog)
+    monkeypatch.setattr(discover.site, "getsitepackages", lambda: [str(site)])
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.syspath_prepend(
+        str(config.source_path / "plugins" / "auto_mas_core" / "src")
+    )
+
+    manager = _PluginManager()
+    try:
+        await manager.initialize()
+        record = registry.by_name("disabled_probe")
+        assert record is not None
+        assert not sentinel.exists()
+        assert record._plugin_cls is None
+        assert record.info.state == PluginState.DISABLED
+    finally:
+        await manager.shutdown()
+        sys.modules.pop("disabled_probe", None)

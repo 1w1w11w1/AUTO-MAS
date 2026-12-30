@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "不關聯",
   "core.scripts.noDescription": "暫無描述資訊",
   "core.scripts.optionsLoadFailed": "選項載入失敗",
+  "core.scripts.orderCorrupted": "本機託管順序資料已損壞，已暫時按預設順序顯示",
+  "core.scripts.orderReset": "重設本機順序",
   "core.scripts.searchAria": "搜尋託管或帳號",
   "core.scripts.searchPlaceholder": "搜尋託管或帳號名稱、ID",
   "core.scripts.template.unknownAuthor": "未知作者",

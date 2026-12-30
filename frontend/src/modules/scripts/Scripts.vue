@@ -72,6 +72,20 @@
     </template>
   </a-alert>
 
+  <a-alert
+    v-else-if="orderCorrupted"
+    type="warning"
+    show-icon
+    :message="t('core.scripts.orderCorrupted')"
+    class="script-list-error"
+  >
+    <template #action>
+      <a-button size="small" @click="resetScriptOrder">{{
+        t('core.scripts.orderReset')
+      }}</a-button>
+    </template>
+  </a-alert>
+
   <!-- 空状态 -->
   <!-- 增加 loadedOnce 条件，避免初始渲染时闪烁 -->
   <div v-if="listLoading && !scriptListError && scripts.length === 0" class="scripts-loading">
@@ -183,6 +197,8 @@ const {
   loadScripts,
   loading: listLoading,
   error: scriptListError,
+  orderCorrupted,
+  resetScriptOrder,
 } = useScriptList()
 const retryingUsers = ref(new Set<string>())
 const { updateUser, deleteUser } = useUserApi()
@@ -273,6 +289,7 @@ const handleAddScript = () => {
 // 拖拽排序已写回后端，父级列表同步成新顺序，否则后续共享对象改动会把顺序弹回去
 const handleScriptsReordered = (reordered: ScriptListItem[]) => {
   scripts.value = [...reordered]
+  orderCorrupted.value = false
 }
 
 const {

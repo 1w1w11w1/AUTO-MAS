@@ -219,11 +219,6 @@ class PluginRecord(ConfigEntry):
 
         await Plugin.set_enabled_on_restart(self, False)
 
-    @trigger_field("info.reload", finish_on_cancel=True)
-    async def on_reload(self) -> None:
-        """旧客户端的重载命令不能再就地替换运行中的实例。"""
-        raise ValueError("插件变更在重启后生效")
-
     def check_removable(self) -> None:
         from app.plugin.errors import PluginPrecheckError
 
@@ -236,10 +231,6 @@ class PluginRecord(ConfigEntry):
             or info.plugin_name in restricted_plugin_names()
         ):
             raise PluginPrecheckError("仅可卸载非受保护的已安装插件")
-
-    @trigger_field("info.uninstall", finish_on_cancel=True)
-    async def on_uninstall(self) -> None:
-        raise ValueError("请在桌面插件中心通过 Runtime 批次卸载")
 
     def _lifecycle_busy(self) -> bool:
         """××中不可开闸。"""
@@ -533,7 +524,3 @@ class PluginMeta(ConfigEntry):
             if self.compute_update_available()
             else UiVisibility.DISABLE
         )
-
-    @trigger_field("info.install", finish_on_cancel=True)
-    async def on_install(self) -> None:
-        raise ValueError("请在桌面插件中心通过 Runtime 批次安装或更新")

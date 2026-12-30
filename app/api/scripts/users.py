@@ -172,9 +172,22 @@ logger = get_logger("托管管理 API")
 async def get_user(user: UserGetIn = Body(...)) -> UserGetOut:
 
     try:
+        script = Config.ScriptConfig.get(uuid.UUID(user.scriptId))
+        if script is None:
+            unavailable = Config.ScriptConfig.contains_record(uuid.UUID(user.scriptId))
+            return UserGetOut(
+                code=409 if unavailable else 404,
+                status="error",
+                message=(
+                    "托管暂不可用，请检查插件版本和配置"
+                    if unavailable
+                    else "托管配置不存在"
+                ),
+                index=[],
+                data={},
+            )
         index, data = await Config.get_user(user.scriptId, user.userId)
         index = [UserIndexItem(**_) for _ in index]
-        script = Config.ScriptConfig[uuid.UUID(user.scriptId)]
         user_configs = script_users(script)
         editor = (
             config_editor_context(user_configs[user.userId]) if user.userId else None
@@ -277,7 +290,19 @@ async def update_user(
     ),
 ) -> ConfigUpdateOut:
     try:
-        entry = script_users(Config.ScriptConfig[user.scriptId])[user.userId]
+        script = Config.ScriptConfig.get(user.scriptId)
+        if script is None:
+            unavailable = Config.ScriptConfig.contains_record(user.scriptId)
+            return ConfigUpdateOut(
+                code=409 if unavailable else 404,
+                status="error",
+                message=(
+                    "托管暂不可用，请检查插件版本和配置"
+                    if unavailable
+                    else "托管配置不存在"
+                ),
+            )
+        entry = script_users(script)[user.userId]
         if guard is not None:
             guard(entry)
         data = config_update_data(entry, user.data)

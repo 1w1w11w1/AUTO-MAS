@@ -124,7 +124,7 @@ def _selected_plugins(config_path: Path) -> list[RequiredPlugin]:
             if action["action"] == "unload" and record is not None:
                 raise ValueError(f"卸载项仍有登记 {action['name']}")
             if (
-                action["action"] in ("restore", "reload", "cascade")
+                action["action"] in ("restore", "reload")
                 and record
                 and str(record.uid) != action["uid"]
             ):
@@ -287,6 +287,23 @@ def _check(
                 name, item.package_name, "version_mismatch", record=record
             )
     error_type = load_errors.get(name)
+    if (
+        not item.require_enabled
+        and not info.enabled
+        and info.state in {PluginState.DISABLED, PluginState.UNLOADED}
+        and not error_type
+    ):
+        return None
+    if (
+        item.require_enabled
+        and not info.enabled
+        and not info.auto_registered
+        and info.state in {PluginState.DISABLED, PluginState.UNLOADED}
+        and not error_type
+    ):
+        return build_missing_plugin(
+            item.plugin_name, item.package_name, "disabled", record=record
+        )
     if record._plugin_cls is None or (item.batch_version is not None and error_type):
         return build_missing_plugin(
             item.plugin_name,
@@ -295,12 +312,6 @@ def _check(
             record=record,
             error_type=error_type,
         )
-    if (
-        not item.require_enabled
-        and not info.enabled
-        and info.state == PluginState.DISABLED
-    ):
-        return None
     if info.state != PluginState.ENABLED:
         # 自动登记且尚未接手成功的记录没有用户停用意图，启用失败归 not_enabled；
         # 只有用户明确停用的记录才报 disabled。
@@ -418,7 +429,8 @@ async def enable_discovered_required_plugins(config_path: Path) -> None:
         if (
             record is None
             or not record.info.auto_registered
-            or record._plugin_cls is None
+            or record._project_dir is None
+            or record.info.code_drift == PluginCodeDrift.PACKAGE_REMOVED
             or record.info.state == PluginState.ENABLED
             or (
                 record.info.source == "installed"
@@ -427,6 +439,8 @@ async def enable_discovered_required_plugins(config_path: Path) -> None:
         ):
             continue
         try:
+            if record._plugin_cls is None:
+                await Plugin.load(record)
             await Plugin.enable(record)
         except Exception as error:
             logger.opt(exception=True).warning(f"接手自动登记的必需插件失败: {name}")
@@ -440,18 +454,24 @@ def ensure_required_plugins(config_path: Path) -> list[MissingPlugin]:
     if not Plugin.initialized:
         # 调用方注入的运行时准备没有初始化插件管理器（初始化失败会先抛出），无从核对。
         return []
+    records = list(Config.plugin_registry.values())
     selected = _selected_plugins(config_path)
     required = collect_required_plugins(config_path)
-    missing = evaluate_required_plugins(
-        [*selected, *required],
-        Config.plugin_registry.values(),
-        load_errors=Plugin.startup_errors,
+    strict_items = [
+        *(item for item in required if item.plugin_name == CORE_PLUGIN_NAME),
+        *selected,
+    ]
+    diagnostic_items = [
+        item for item in required if item.plugin_name != CORE_PLUGIN_NAME
+    ]
+    blocked = evaluate_required_plugins(
+        strict_items, records, load_errors=Plugin.startup_errors
     )
-    strict = {CORE_PLUGIN_NAME, *(item.plugin_name for item in selected)}
-    for item in missing:
-        if item.plugin_name not in strict:
-            logger.warning(f"插件 {item.plugin_name} 不可用，保留配置：{item.reason}")
-    blocked = [item for item in missing if item.plugin_name in strict]
     if blocked:
         raise missing_plugins_error(blocked)
-    return missing
+    diagnostics = evaluate_required_plugins(
+        diagnostic_items, records, load_errors=Plugin.startup_errors
+    )
+    for item in diagnostics:
+        logger.warning(f"插件 {item.plugin_name} 不可用，保留配置：{item.reason}")
+    return diagnostics

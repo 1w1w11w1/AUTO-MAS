@@ -712,9 +712,7 @@ async def test_batch_lifecycle(cascade_plugins, monkeypatch, tmp_path, remove):
         {},
     )
     assert [(row["name"], row["action"]) for row in plan["items"]] == (
-        [("cascade_a", "unload")]
-        if remove
-        else [("cascade_b", "cascade"), ("cascade_a", "reload")]
+        [("cascade_a", "unload")] if remove else [("cascade_a", "reload")]
     )
     result = await _execute_confirmed_plan(tmp_path, plan)
     active = _active_path(tmp_path)
@@ -943,13 +941,12 @@ async def test_batch_shared_downstream_and_inactive_plugins(
         monkeypatch.setattr(records[name]._plugin_cls, "__init__", unexpected)
     result = await _execute_confirmed_plan(tmp_path, plan)
     assert result["success"], result
-    order = [step["name"] for step in result["items"]]
-    assert len(order) == len(set(order)) == 6
-    assert (
-        order.index("leaf")
-        < order.index("middle")
-        < min(order.index("left"), order.index("right"))
-    )
+    assert [(step["name"], step["action"]) for step in result["items"]] == [
+        ("left", "reload"),
+        ("paused", "reload"),
+        ("right", "reload"),
+        ("unused", "unload"),
+    ]
     assert (
         next(s for s in result["items"] if s["name"] == "unused")["unloadHook"]
         == "not_mounted"
@@ -1017,21 +1014,22 @@ async def test_batch_exit_digest_reuses_only_valid_snapshot(
     import json
     import os
 
+    from app.core import ChangeGate
+    from app.core.change_drain import ActiveChange
     from app.core.operation_backup import inventory, source_digest
     from app.core.operation_restore import _active_path
     from app.core.plugin.batch_lifecycle import (
-        BatchReservation,
+        decide_batch,
         finalize_batch,
-        run_batch,
+        reserve_batch,
     )
-
-    class Confirmed(BatchReservation):
-        async def _run(self):
-            return await run_batch(self.plan, execute=True, reservation=self)
 
     _, _, plan = await installed_batch({"probe": ()}, ["probe"], upgrades=["probe"])
     op = plan["operationId"]
-    from app.core.operation_backup import BackupSnapshot
+    owner = "operation:" + op
+    lease = ActiveChange(owner, "wait")
+    monkeypatch.setattr(ChangeGate, "_active", lease)
+    monkeypatch.setattr(ChangeGate, "_draining_sessions", None)
 
     stable = tmp_path / "config/old"
     stable.parent.mkdir(exist_ok=True)
@@ -1045,8 +1043,24 @@ async def test_batch_exit_digest_reuses_only_valid_snapshot(
     stamp = recent.stat()
     active = _active_path(tmp_path)
     active.parent.mkdir(parents=True, exist_ok=True)
-    job = Confirmed(plan, "owner", "lease", BackupSnapshot())
-    published = await asyncio.wait_for(job.ready, timeout=10)
+    active.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "handoffProtocol": 1,
+                "writer": "electron",
+                "operationId": op,
+                "stage": "backing_up",
+                "kind": "online_plugin_batch",
+                "lock": {"sha256": plan["lock"]},
+                "pluginBatch": {"lifecycle": plan},
+                "backup": {"directories": ["config", "data"]},
+            }
+        )
+    )
+    published = await reserve_batch(
+        tmp_path, op, owner, lease.lease_id, plan["digest"], plan["instanceId"]
+    )
     archive = tmp_path / published["backup"]["archivePath"]
     saved_archive = archive.read_bytes()
     active.write_text(
@@ -1078,8 +1092,8 @@ async def test_batch_exit_digest_reuses_only_valid_snapshot(
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", observe)
-        job.decision.set_result(True)
-        assert (await job.worker)["success"]
+        result = await decide_batch(tmp_path, op, lease.lease_id, owner, plan["digest"])
+        assert result["success"]
         recent.write_bytes(b"two")
         os.utime(recent, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         if scenario == "replace":

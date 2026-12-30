@@ -49,12 +49,10 @@ from app.plugin.errors import (
 from app.plugin.http import HttpRegistry, collect_route_decls
 from app.plugin.runtime import discover, loader
 from app.plugin.runtime import market as plugin_market
-from app.plugin.runtime.watch import SourceWatcher
 from app.plugin.services import ServiceRegistry
 from app.plugin.signals import (
     capabilities_changed,
     plugin_signals,
-    sources_changed,
 )
 from app.plugin.types import (
     CORE_PLUGIN_NAME,
@@ -62,8 +60,6 @@ from app.plugin.types import (
     LifecycleContext,
     PluginCodeDrift,
     PluginState,
-    SourceChange,
-    SourcesChangedPayload,
     restricted_plugin_names,
 )
 from app.plugin.ws_relay import PluginWsRelay
@@ -147,7 +143,7 @@ class _PluginManager:
     """主程序插件管理器：DFS 级联、依赖字典、失败分支。"""
 
     def __init__(self) -> None:
-        """建立服务与 HTTP 注册表、专项声明索引、生命周期互斥锁及源码变更观察状态。"""
+        """建立服务与 HTTP 注册表、专项声明索引及生命周期互斥锁。"""
         self.services = ServiceRegistry()
         self._service_resolver = _ServiceResolver(self.services)
         self.http = HttpRegistry()
@@ -158,9 +154,6 @@ class _PluginManager:
         self._busy = asyncio.Lock()
         self._initialized = False
         self._core_pep440: str | None = None
-        self._watcher: SourceWatcher | None = None
-        self._source_queue: asyncio.Queue[SourcesChangedPayload] | None = None
-        self._source_worker_task: asyncio.Task[None] | None = None
         self._calls: dict[UUID, CallGate] = {}
         # 退出开始后不再受理新的生命周期操作；插件之间的服务调用要留到停完任务之后才封。
         self._entries_sealed = False
@@ -181,7 +174,11 @@ class _PluginManager:
 
         def resolve(kind: ConfigKind | None, uid: UUID | None) -> ConfigEntry:
             current = Config.plugin_registry.get(owner)
-            if current is None or current is not original() or self._calls.get(owner) is not gate:
+            if (
+                current is None
+                or current is not original()
+                or self._calls.get(owner) is not gate
+            ):
                 raise PluginBusyError("插件实例已失效")
             if kind is None:
                 entry = current._config
@@ -190,7 +187,10 @@ class _PluginManager:
                 tool = self.tool_types.get(owner)
                 game = self.game_types.get(owner)
                 collection, expected = {
-                    "script": (Config.ScriptConfig, script.script_type if script else None),
+                    "script": (
+                        Config.ScriptConfig,
+                        script.script_type if script else None,
+                    ),
                     "plan": (Config.PlanConfig, script.plan_type if script else None),
                     "game": (Config.GameConfig, game.game_class if game else None),
                     "tool": (Config.ToolConfig, tool.tool_class if tool else None),
@@ -198,7 +198,11 @@ class _PluginManager:
                 entry = collection.get(uid) if expected and uid is not None else None
                 if type(entry) is not expected:
                     raise KeyError(uid)
-            if entry is None or entry.activation_state != NodeState.ACTIVE or entry.persist_blocked:
+            if (
+                entry is None
+                or entry.activation_state != NodeState.ACTIVE
+                or entry.persist_blocked
+            ):
                 raise KeyError(uid)
             return entry
 
@@ -367,7 +371,7 @@ class _PluginManager:
             if self._verifying_batch and lifecycle:
                 await self._finish_removals(lifecycle["items"])
             self._batch_disabled = set(lifecycle.get("disabled", []))
-            # load 在导入前逐个检查版本。单个专项不兼容时保留登记和配置。
+            # load 在导入前逐个检查版本；停用插件在启动期只保留元数据，不导入顶层模块。
             for record in sorted(
                 Config.plugin_registry.values(),
                 key=lambda r: r.info.plugin_name or "",
@@ -379,6 +383,19 @@ class _PluginManager:
                     record.info.last_error = f"{record.info.plugin_name} 环境缺失，请在插件市场手动补装兼容版本"
                     record.info.state = PluginState.FAULT_LOAD
                     await record.commit()
+                    continue
+                if not record.info.is_core and not record.info.enabled:
+                    if (
+                        record.info.state != PluginState.DISABLED
+                        or record.info.lifecycle_context != LifecycleContext.IDLE
+                        or record.info.code_drift == PluginCodeDrift.NEEDS_RELOAD
+                        or record.info.last_error
+                    ):
+                        record.info.state = PluginState.DISABLED
+                        record.info.lifecycle_context = LifecycleContext.IDLE
+                        record.info.code_drift = PluginCodeDrift.NORMAL
+                        record.info.last_error = ""
+                        await record.commit()
                     continue
                 try:
                     await self.load(record, held=True)
@@ -416,13 +433,6 @@ class _PluginManager:
             self._batch_disabled.clear()
             self._initialized = True
 
-            # ── 源码监视：plugins/*/ 代码变更 → sources_changed → 增量 refresh ──
-            sources_changed.connect(self._on_sources_changed)
-            self._source_queue = asyncio.Queue()
-            self._source_worker_task = asyncio.create_task(self._source_worker())
-            self._watcher = SourceWatcher(plugins_dir=Config.plugins_path)
-            self._watcher.start()
-
     def _remember_startup_error(self, record: PluginRecord, error: Exception) -> None:
         """只留异常类型名：初始化失败时健康接口仍开放，异常正文可能含本地路径或配置值，
         只进日志。"""
@@ -445,21 +455,6 @@ class _PluginManager:
         for gate in self._calls.values():
             gate.accepting = False
 
-    async def stop_watching(self) -> None:
-        """停止监视及元数据刷新，在主业务退出前收敛新派发。"""
-        watcher = self._watcher
-        self._watcher = None
-        if watcher is not None:
-            await watcher.stop()
-        sources_changed.disconnect(self._on_sources_changed)
-        source_task = self._source_worker_task
-        self._source_worker_task = None
-        self._source_queue = None
-        if source_task is not None:
-            source_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await source_task
-
     async def shutdown(self) -> None:
         """进程退出收尾（≠ 产品禁用；假定随后进程退出）。
 
@@ -476,7 +471,6 @@ class _PluginManager:
             # 初始化没走完（后台初始化被取消）也可能已经登记了部分服务，同样封住。
             self.seal()
             return
-        await self.stop_watching()
         async with self._busy:
             # ── 1. 密封对外入口（网关 503；服务 get/require 拒绝）──
             self.seal()
@@ -1949,53 +1943,6 @@ class _PluginManager:
     def signals(self) -> Namespace:
         """返回插件框架共享的信号命名空间，供宿主订阅生命周期事件。"""
         return plugin_signals
-
-    # ==================== 源码监视订阅 ====================
-
-    def _on_sources_changed(
-        self, sender: object, payload: SourcesChangedPayload
-    ) -> None:
-        """将监视信号加入合并队列，由统一发现流程检查来源及冲突。"""
-        queue = self._source_queue
-        if not self._initialized or queue is None:
-            return
-        queue.put_nowait(payload)
-
-    async def _source_worker(self) -> None:
-        """合并源码变化并校验完整候选，仅标记需重载，不自动切换运行实现。"""
-        queue = self._source_queue
-        if queue is None:
-            return
-        while True:
-            payload = await queue.get()
-            pending: dict[str, bool] = {}
-            for change in payload.changes:
-                pending[change.local_dir] = (
-                    pending.get(change.local_dir, False) or change.code_touched
-                )
-            while not queue.empty():
-                next_payload = queue.get_nowait()
-                for change in next_payload.changes:
-                    pending[change.local_dir] = (
-                        pending.get(change.local_dir, False) or change.code_touched
-                    )
-            if not self._initialized:
-                continue
-            changes = tuple(
-                SourceChange(
-                    local_dir=local_dir,
-                    code_touched=code_touched,
-                )
-                for local_dir, code_touched in sorted(pending.items())
-            )
-            try:
-                # 锁顺序硬约束：Manager._busy → discover.refresh_lock。
-                async with self._busy:
-                    await discover.refresh(scope=discover.RefreshScope(changes=changes))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("源码变更 refresh 失败")
 
     @property
     def initialized(self) -> bool:

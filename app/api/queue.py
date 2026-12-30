@@ -250,11 +250,14 @@ async def update_queue(queue: QueueUpdateIn = Body(...)) -> ConfigUpdateOut:
             code=409, status="error", message=REMOTE_RESTART_UNAVAILABLE
         )
     try:
+        entry = Config._require_queue(queue.queueId)
         return await config_update_result(
-            Config.QueueConfig[UUID(queue.queueId)],
+            entry,
             Config.update_queue(queue.queueId, data),
             ConfigUpdateOut(),
         )
+    except QueueNotFoundError as e:
+        return ConfigUpdateOut(code=404, status="error", message=str(e))
     except Exception as e:
         logger.opt(exception=True).warning(f"update_queue失败: {type(e).__name__}: {e}")
         return ConfigUpdateOut(
@@ -467,6 +470,14 @@ async def add_item(item: QueueSetInBase = Body(...)) -> QueueItemCreateOut:
     try:
         uid, config = await Config.add_queue_item(item.queueId)
         data = QueueItem(**config.model_dump(context={"audience": "api"}))
+    except QueueNotFoundError as e:
+        return QueueItemCreateOut(
+            code=404,
+            status="error",
+            message=str(e),
+            queueItemId="",
+            data=QueueItem(**{}),
+        )
     except Exception as e:
         # 循环运行中的队列会拒绝增删队列项，原因要带回给前端提示
         logger.opt(exception=True).warning(f"add_item失败: {type(e).__name__}: {e}")
@@ -496,6 +507,8 @@ async def update_item(item: QueueItemUpdateIn = Body(...)) -> OutBase:
             item.data.model_dump(exclude_unset=True),
             expected_script_id=item.expectedScriptId,
         )
+    except (QueueNotFoundError, QueueItemNotFoundError) as error:
+        return OutBase(code=404, status="error", message=str(error))
     except ValueError as error:
         logger.warning(f"update_item失败: {error}")
         return OutBase(code=500, status="error", message=str(error))
@@ -518,6 +531,8 @@ async def delete_item(item: QueueItemDeleteIn = Body(...)) -> OutBase:
 
     try:
         await Config.del_queue_item(item.queueId, item.queueItemId)
+    except (QueueNotFoundError, QueueItemNotFoundError) as error:
+        return OutBase(code=404, status="error", message=str(error))
     except Exception as e:
         logger.opt(exception=True).warning(f"delete_item失败: {type(e).__name__}: {e}")
         return OutBase(
@@ -537,6 +552,8 @@ async def reorder_item(item: QueueItemReorderIn = Body(...)) -> OutBase:
 
     try:
         await Config.reorder_queue_item(item.queueId, item.indexList)
+    except (QueueNotFoundError, QueueItemNotFoundError) as error:
+        return OutBase(code=404, status="error", message=str(error))
     except Exception as e:
         logger.opt(exception=True).warning(f"reorder_item失败: {type(e).__name__}: {e}")
         return OutBase(

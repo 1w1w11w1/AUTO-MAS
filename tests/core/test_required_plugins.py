@@ -137,6 +137,66 @@ def test_online_batch_checks_selected_wheel_before_ready(tmp_path, monkeypatch):
     ensure_required_plugins(config)
 
 
+def test_disabled_plugin_in_batch_and_existing_config_does_not_block_startup(
+    tmp_path, monkeypatch
+):
+    """停用插件既有旧托管引用又出现在候选批次中时，按来源拆开验收，不误报 disabled 阻断启动。"""
+    from app.core import Config, Plugin
+
+    config = tmp_path / "config"
+    config.mkdir()
+    _write_scripts(config, "MaaConfig")
+    monkeypatch.setenv("AUTO_MAS_APP_ROOT", str(tmp_path))
+    monkeypatch.setenv("AUTO_MAS_OPERATION_ID", OPERATION_ID)
+    active = tmp_path / "runtime-state/operations/active.json"
+    active.parent.mkdir(parents=True)
+    name, package = "maa_adapter", "auto-mas-maa-adapter"
+    batch = {
+        "schemaVersion": 1,
+        "handoffProtocol": 1,
+        "writer": "electron",
+        "operationId": OPERATION_ID,
+        "stage": "verifying_boot",
+        "status": "in_progress",
+        "kind": "online_plugin_batch",
+        "pluginBatch": {
+            "selection": {
+                "installs": [
+                    {
+                        "pluginName": name,
+                        "packageName": package,
+                        "version": MAA_MINIMUM,
+                    }
+                ],
+                "uninstalls": [],
+            }
+        },
+        "candidate": {"pluginPins": [{"packageName": package, "version": MAA_MINIMUM}]},
+        "failureEvidence": {"choices": [{"pluginName": name, "enabled": False}]},
+    }
+    active.write_text(json.dumps(batch))
+    # 停用插件在启动阶段不会执行 load()，_plugin_cls 为 None 且状态为 DISABLED。
+    disabled_maa = _record(
+        name,
+        package,
+        MAA_MINIMUM,
+        enabled=False,
+        state=PluginState.DISABLED,
+        loaded=False,
+    )
+    records = [_core(), disabled_maa]
+    monkeypatch.setattr(Plugin, "_initialized", True)
+    monkeypatch.setattr(Plugin, "startup_errors", {})
+    monkeypatch.setattr(
+        type(Config.plugin_registry), "values", lambda self: iter(records)
+    )
+
+    diagnostics = ensure_required_plugins(config)
+    assert [(item.plugin_name, item.reason) for item in diagnostics] == [
+        ("maa_adapter", "disabled")
+    ]
+
+
 def test_collects_core_and_config_requirements(tmp_path):
     config_path = tmp_path / "config"
     config_path.mkdir()

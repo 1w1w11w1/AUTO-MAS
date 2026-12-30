@@ -336,7 +336,7 @@ async def run():
     ]
     for name in names:
         assert (Config.config_path / name).read_bytes() == originals[name], name
-    assert data_version() == "v2.5"
+    assert data_version() == "v2.3"
 
 asyncio.run(main(run))
 """
@@ -611,7 +611,7 @@ asyncio.run(main(run))
 """
     run_startup(root, stale, **kwargs)
     assert game_snapshot(root) == baseline
-    assert data_version(root) == "v2.5"
+    assert data_version(root) == "v2.3"
 
     install_plugin(
         site,
@@ -703,7 +703,7 @@ async def run():
     await Config.check_data(prepare_plugins=Plugin.initialize)
     assert startup_diagnostics() == [("maa_adapter", "auto-mas-maa-adapter", "version_mismatch")]
     assert path.read_bytes() == original
-    assert data_version() == "v2.5"
+    assert data_version() == "v2.3"
 
 asyncio.run(main(run))
 """

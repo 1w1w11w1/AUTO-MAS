@@ -191,11 +191,21 @@ async def get_plan(plan: PlanGetIn = Body(...)) -> PlanGetOut:
     try:
         entry = None
         if plan.planId is not None:
-            # 只把当前计划确实缺失视为 404，序列化或编辑器内部的缺键仍报错。
-            entry = Config.PlanConfig.get(UUID(plan.planId))
+            # 只把当前计划确实缺失或暂不可用视为 404/409，序列化或编辑器内部的缺键仍报错。
+            plan_uid = UUID(plan.planId)
+            entry = Config.PlanConfig.get(plan_uid)
             if entry is None:
+                unavailable = Config.PlanConfig.contains_record(plan_uid)
                 return PlanGetOut(
-                    code=404, status="error", message="计划表不存在", index=[], data={}
+                    code=409 if unavailable else 404,
+                    status="error",
+                    message=(
+                        "计划表暂不可用，请检查插件版本和配置"
+                        if unavailable
+                        else "计划表不存在"
+                    ),
+                    index=[],
+                    data={},
                 )
         raw_index, raw_data = await Config.get_plan(plan.planId)
         index = [PlanIndexItem(**_) for _ in raw_index]
@@ -243,7 +253,18 @@ async def update_plan(
 ) -> ConfigUpdateOut:
 
     try:
-        entry = Config.PlanConfig[plan.planId]
+        entry = Config.PlanConfig.get(plan.planId)
+        if entry is None:
+            unavailable = Config.PlanConfig.contains_record(plan.planId)
+            return ConfigUpdateOut(
+                code=409 if unavailable else 404,
+                status="error",
+                message=(
+                    "计划表暂不可用，请检查插件版本和配置"
+                    if unavailable
+                    else "计划表不存在"
+                ),
+            )
         if guard is not None:
             guard(entry)
         data = config_update_data(entry, plan.data, extra="forbid")

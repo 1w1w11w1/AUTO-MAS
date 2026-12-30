@@ -678,3 +678,88 @@ def test_interrupted_plan_write_does_not_leave_migration_marker(tmp_path, monkey
     with pytest.raises(OSError, match="interrupted"):
         retire_baah_plans(config)
     assert "BAAHPlanConfig" in plans.read_text(encoding="utf8")
+
+
+@pytest.mark.asyncio
+async def test_legacy_version_not_advanced_when_unavailable_records_exist(
+    isolated_app_paths, monkeypatch
+):
+    """旧版数据（version != v2.5）存在缺插件导致的暂不可用记录时，不得静默推进数据库版本到 v2.5。"""
+    import sqlite3
+    from contextlib import closing
+
+    from app.config import ConfigCollection
+    from app.core.config.upgrade import upgrade_data
+    from app.models.config import (
+        GameEntry,
+        GeneralConfig,
+        PlanEntry,
+        PluginMeta,
+        PluginRecord,
+        PluginRegistryCollection,
+        QueueConfig,
+        ToolEntry,
+    )
+
+    config = isolated_app_paths
+    missing_uid = str(uuid4())
+    config_io.write_file(
+        config.config_path / "scripts.yaml",
+        {
+            "order": [{"uid": missing_uid, "type": "MissingPluginScript"}],
+            "data": {missing_uid: {"Info": {"Name": "缺插件旧托管"}}},
+        },
+    )
+    with closing(sqlite3.connect(config.database_path)) as db, db:
+        db.execute("CREATE TABLE version(v text)")
+        db.execute("INSERT INTO version VALUES ('v2.3')")
+
+    config.ScriptConfig = ConfigCollection.build(
+        [GeneralConfig],
+        file=config.config_path / "scripts.yaml",
+        plugin_records=True,
+    )
+    config.PlanConfig = ConfigCollection[PlanEntry].build(
+        [PlanEntry],
+        file=config.config_path / "plans.yaml",
+        plugin_records=True,
+    )
+    config.GameConfig = ConfigCollection[GameEntry].build(
+        [GameEntry],
+        file=config.config_path / "games.yaml",
+        plugin_records=True,
+    )
+    config.ToolConfig = ConfigCollection[ToolEntry].build(
+        [ToolEntry],
+        file=config.config_path / "plugin_tools.yaml",
+        plugin_records=True,
+    )
+    config.QueueConfig = ConfigCollection[QueueConfig].build(
+        [QueueConfig], file=config.config_path / "queues.yaml"
+    )
+    config.plugin_registry = PluginRegistryCollection.build(
+        [PluginRecord], file=config.config_path / "plugin_registry.yaml"
+    )
+    config.plugin_catalog = ConfigCollection[PluginMeta].build(
+        [PluginMeta], file=config.config_path / "plugin_catalog.yaml"
+    )
+    config._config_nodes.update(
+        {
+            "ScriptConfig": config.ScriptConfig,
+            "PlanConfig": config.PlanConfig,
+            "GameConfig": config.GameConfig,
+            "ToolConfig": config.ToolConfig,
+            "QueueConfig": config.QueueConfig,
+            "plugin_registry": config.plugin_registry,
+            "plugin_catalog": config.plugin_catalog,
+        }
+    )
+
+    await upgrade_data(config)
+    with closing(sqlite3.connect(config.database_path)) as db:
+        assert db.execute("SELECT v FROM version").fetchone()[0] == "v2.3"
+    assert config.ScriptConfig.contains_record(missing_uid)
+    assert config.ScriptConfig.get(missing_uid) is None
+    assert any(
+        "部分配置暂不可用" in notice["title"] for notice in config.startup_notices
+    )

@@ -528,42 +528,48 @@ async def upgrade_data(
         if layout_pending:
             await migrate_windows_credentials(config)
         await config_manager.flush()
-    # v1.11 → v2.0：文档转换、当前类型激活及最终保存全部成功。
-    if version == "v1.11":
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.0",))
-            database.commit()
-        version = "v2.0"
-    # v2.0 → v2.1：清除旧历史存储，清理失败不推进该段版本。
-    if version == "v2.0":
-        await asyncio.to_thread(_clear_legacy_history, config)
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.1",))
-            database.commit()
-        version = "v2.1"
-    # v2.1 → v2.2：专项插件化，激活、载荷接手及最终保存已成功。
-    if version == "v2.1":
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.2",))
-            database.commit()
-        version = "v2.2"
-    # v2.2 → v2.3：其余专项和游戏插件化，配置及游戏资源已成功激活并保存。
-    if version == "v2.2":
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.3",))
-            database.commit()
-        version = "v2.3"
-    # v2.3 → v2.4：新集合已通过激活和保存，才提交检查点。
-    if version == "v2.3":
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.4",))
-            database.commit()
-        version = "v2.4"
-    # v2.4 → v2.5：游戏与托管都已激活并持久化。
-    if version == "v2.4":
-        with closing(sqlite3.connect(config.database_path)) as database:
-            database.execute("UPDATE version SET v = ?", ("v2.5",))
-            database.commit()
+    if not unavailable:
+        # v1.11 → v2.0：文档转换、当前类型激活及最终保存全部成功。
+        if version == "v1.11":
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.0",))
+                database.commit()
+            version = "v2.0"
+        # v2.0 → v2.1：清除旧历史存储，清理失败不推进该段版本。
+        if version == "v2.0":
+            await asyncio.to_thread(_clear_legacy_history, config)
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.1",))
+                database.commit()
+            version = "v2.1"
+        # v2.1 → v2.2：专项插件化，激活、载荷接手及最终保存已成功。
+        if version == "v2.1":
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.2",))
+                database.commit()
+            version = "v2.2"
+        # v2.2 → v2.3：其余专项和游戏插件化，配置及游戏资源已成功激活并保存。
+        if version == "v2.2":
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.3",))
+                database.commit()
+            version = "v2.3"
+        # v2.3 → v2.4：新集合已通过激活和保存，才提交检查点。
+        if version == "v2.3":
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.4",))
+                database.commit()
+            version = "v2.4"
+        # v2.4 → v2.5：游戏与托管都已激活并持久化。
+        if version == "v2.4":
+            with closing(sqlite3.connect(config.database_path)) as database:
+                database.execute("UPDATE version SET v = ?", ("v2.5",))
+                database.commit()
+    elif version != "v2.5":
+        logger.warning(
+            f"旧版配置（{version}）仍有 {len(unavailable)} 条暂不可用记录，"
+            "保留当前数据版本检查点，待相关插件就绪后完成迁移"
+        )
 
     await asyncio.to_thread(
         finish_layout, config, config.config_path / MIGRATION_RECORD, maafw_layout

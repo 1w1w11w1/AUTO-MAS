@@ -264,6 +264,21 @@ async def add_script(script: ScriptCreateIn = Body(...)) -> ScriptCreateOut:
 async def get_script(script: ScriptGetIn = Body(...)) -> ScriptGetOut:
 
     try:
+        if script.scriptId is not None:
+            entry = Config.ScriptConfig.get(script.scriptId)
+            if entry is None:
+                unavailable = Config.ScriptConfig.contains_record(script.scriptId)
+                return ScriptGetOut(
+                    code=409 if unavailable else 404,
+                    status="error",
+                    message=(
+                        "托管暂不可用，请检查插件版本和配置"
+                        if unavailable
+                        else "托管配置不存在"
+                    ),
+                    index=[],
+                    data={},
+                )
         index, data = await Config.get_script(script.scriptId)
         activity_games = calendar_script_games()
         editor = None
@@ -344,7 +359,18 @@ async def update_script(
 ) -> ConfigUpdateOut:
 
     try:
-        entry = Config.ScriptConfig[script.scriptId]
+        entry = Config.ScriptConfig.get(script.scriptId)
+        if entry is None:
+            unavailable = Config.ScriptConfig.contains_record(script.scriptId)
+            return ConfigUpdateOut(
+                code=409 if unavailable else 404,
+                status="error",
+                message=(
+                    "托管暂不可用，请检查插件版本和配置"
+                    if unavailable
+                    else "托管配置不存在"
+                ),
+            )
         if guard is not None:
             guard(entry)
         data = config_update_data(entry, script.data)

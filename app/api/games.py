@@ -140,11 +140,29 @@ class GameRoute(APIRoute):
 router = APIRouter(prefix="/api/games", tags=["游戏与设备"], route_class=GameRoute)
 
 
+def _require_game(game_id: UUID):
+    entry = Config.GameConfig.get(game_id)
+    if entry is not None:
+        return entry
+    if Config.GameConfig.contains_record(game_id):
+        raise ValueError("游戏配置暂不可用，请检查插件版本和配置")
+    raise KeyError("游戏配置不存在")
+
+
+def _require_script(script_id: UUID):
+    entry = Config.ScriptConfig.get(script_id)
+    if entry is not None:
+        return entry
+    if Config.ScriptConfig.contains_record(script_id):
+        raise ValueError("托管暂不可用，请检查插件版本和配置")
+    raise KeyError("托管不存在")
+
+
 @router.post("/binding/options", tags=["Get"], response_model=GameBindingOptionsOut)
 async def game_binding_options(body: GameBindingOptionsIn) -> GameBindingOptionsOut:
     from app.models.script_access import script_users
 
-    script = Config.ScriptConfig[body.scriptId]
+    script = _require_script(body.scriptId)
     owner = script_users(script)[body.userId] if body.userId is not None else None
     target = owner if owner is not None else script
     hint = next(
@@ -166,7 +184,9 @@ async def game_binding_options(body: GameBindingOptionsIn) -> GameBindingOptions
                 if script.game.game_id == "-":
                     reason = "托管未选择游戏，账号不能继承"
             else:
-                entry = Config.GameConfig[value]
+                entry = Config.GameConfig.get(value)
+                if entry is None:
+                    continue
                 if GameManager.game_type_key(
                     entry
                 ) == "avd" and not Config.script_supports_mod_avd(script):
@@ -230,7 +250,7 @@ async def get_games(body: GameGetIn = Body(default_factory=GameGetIn)) -> GameGe
     entries = (
         list(Config.GameConfig.items())
         if body.gameId is None
-        else [(body.gameId, Config.GameConfig[body.gameId])]
+        else [(body.gameId, _require_game(body.gameId))]
     )
     data = {}
     order = []
@@ -261,7 +281,7 @@ GameWriteGuard = Annotated[
 async def update_game(
     body: GameUpdateIn, guard: GameWriteGuard = None
 ) -> ConfigUpdateOut:
-    entry = Config.GameConfig[body.gameId]
+    entry = _require_game(body.gameId)
     if guard is not None:
         guard(entry)
     return await config_update_result(
@@ -273,7 +293,7 @@ async def update_game(
 async def update_game_device(
     body: GameDeviceUpdateIn, guard: GameWriteGuard = None
 ) -> ConfigUpdateOut:
-    device = Config.GameConfig[body.gameId].devices[body.deviceId]
+    device = _require_game(body.gameId).devices[body.deviceId]
     if guard is not None:
         guard(device)
     return await config_update_result(
@@ -285,7 +305,7 @@ async def update_game_device(
 
 @router.post("/delete", tags=["Delete"], response_model=OutBase)
 async def delete_game(body: GameIdIn) -> OutBase:
-    entry = Config.GameConfig[body.gameId]
+    entry = _require_game(body.gameId)
     if entry.is_locked or entry.actions_busy:
         raise ValueError("游戏目标正在使用，不能删除")
     Config.GameConfig.remove(body.gameId)
@@ -306,7 +326,7 @@ async def import_game(body: GameIdIn) -> GameGetOut:
 
 @router.post("/settings/get", tags=["Get"], response_model=GameSettingsOut)
 async def game_device_settings(body: GameDeviceIn) -> GameSettingsOut:
-    control = Config.GameConfig[body.gameId]._control
+    control = _require_game(body.gameId)._control
     if not isinstance(control, ManagedEmulatorControl):
         raise ValueError("所选目标不是受控模拟器，不提供实例设置")
     return GameSettingsOut(data=(await control.read_settings(body.deviceId)).to_dict())

@@ -73,6 +73,8 @@ def _target(uid: UUID) -> tuple[PluginRecord, ToolEntry]:
         record = Config.plugin_registry.get(owner) if owner else None
         if record is not None and Plugin.registered_tool(record) is not None:
             return record, entry
+    if Config.ToolConfig.contains_record(uid):
+        raise HTTPException(409, "工具配置暂不可用，请检查插件版本和配置")
     raise HTTPException(404, "工具未启用或配置不存在")
 
 

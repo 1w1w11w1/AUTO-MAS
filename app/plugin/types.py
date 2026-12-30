@@ -102,10 +102,3 @@ class SourceChange:
 
     local_dir: str
     code_touched: bool = False
-
-
-@dataclass(frozen=True)
-class SourcesChangedPayload:
-    """源码监视防抖后的插件目录变更。"""
-
-    changes: tuple[SourceChange, ...]

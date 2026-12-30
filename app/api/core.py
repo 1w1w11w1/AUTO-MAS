@@ -398,7 +398,7 @@ class BatchCleanupOut(BaseModel):
 
 class BatchStepOut(BaseModel):
     name: str
-    action: Literal["install", "restore", "unload", "reload", "cascade"]
+    action: Literal["install", "restore", "unload", "reload"]
     mounted: bool
     uid: str | None
     enabled: bool
@@ -423,8 +423,8 @@ class BatchPlanOut(BatchCheckOut):
 
 class BatchResultItemOut(BaseModel):
     name: str
-    action: Literal["unload", "cascade", "reload"]
-    status: Literal["pending", "checking", "started", "done", "failed"]
+    action: Literal["unload", "reload"]
+    status: Literal["pending", "done", "failed"]
     unloadHook: Literal["not_mounted"] | None = None
 
 

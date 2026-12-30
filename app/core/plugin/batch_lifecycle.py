@@ -1,9 +1,12 @@
-"""在线插件批次。旧进程只拆卸已确认的实例，发行包交给 Runtime。"""
+"""在线插件批次。旧进程只做备份契约校验、封口排空与刷盘，发行包切换交给 Runtime。"""
+
+from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,18 +37,18 @@ def plan_batch(
     removals: list[str],
     installs: dict[str, str],
 ) -> dict:
-    """以锁定版本判定根项，按旧服务依赖进行一次后序遍历。"""
-    from app.core import Config, Plugin
+    """以锁定版本判定本批变更项并生成摘要，变更在重启后由 Runtime 统一生效。"""
+    from app.core import Config
 
     registry = Config.plugin_registry
     removed = set(removals)
     if len(removed) != len(removals) or removed.intersection(installs):
         raise ValueError("插件批次选择冲突")
-    roots = {}
-    enabled = {}
-    running = {}
-    disabled = []
-    missing = set()
+    roots: dict[str, str] = {}
+    enabled: dict[str, bool] = {}
+    running: dict[str, dict[str, str]] = {}
+    disabled: list[str] = []
+    missing: set[str] = set()
     for record in registry.values():
         info = record.info
         name = info.plugin_name
@@ -87,25 +90,11 @@ def plan_batch(
         if registry.by_name(name) is None:
             roots[name] = "install"
     items: list[dict[str, Any]] = []
-    visiting: set[str] = set()
-    done: set[str] = set()
-
-    def visit(name: str) -> None:
-        if name in visiting:
-            raise ValueError(f"旧插件服务依赖成环 {name}")
-        if name in done:
-            return
-        visiting.add(name)
+    for name in sorted(roots):
+        action = roots[name]
         record = registry.by_name(name)
-        action = roots.get(name, "cascade")
-        if record and action not in ("restore", "install", "unload"):
-            for child in Plugin._downstream(record):
-                if (
-                    child.info.state == PluginState.ENABLED
-                    or child.info.plugin_name in roots
-                ):
-                    visit(child.info.plugin_name)
         if action == "unload":
+            assert record is not None
             record.check_removable()
             if record._vis_uninstall() != UiVisibility.SHOW:
                 raise ValueError(f"{name} 当前不允许卸载")
@@ -121,11 +110,6 @@ def plan_batch(
                 "cleanup": [],
             }
         )
-        visiting.remove(name)
-        done.add(name)
-
-    for name in sorted(roots):
-        visit(name)
     result = {
         "operationId": operation_id,
         "instanceId": instance,
@@ -197,18 +181,30 @@ class BatchFlushError(RuntimeError):
     """在线归档前未确认写盘，必须保持封口。"""
 
 
-async def preview_blockers(plan: dict) -> list[dict[str, str]]:
-    """只报告当前占用，实际执行仍独立复核两次。"""
-    from app.core import Config, Plugin
-    from app.plugin.errors import PluginPrecheckError
+def _work_items(plan: dict) -> list[dict[str, Any]]:
+    return [
+        item for item in plan["items"] if item["action"] not in ("install", "restore")
+    ]
+
+
+def _resolve_records(work: list[dict[str, Any]]) -> list[Any]:
+    from app.core import Config
 
     records = []
-    for item in plan["items"]:
-        if item["action"] not in ("install", "restore"):
-            record = Config.plugin_registry.by_name(item["name"])
-            if record is None:
-                raise ValueError("插件登记变化，请重新预览")
-            records.append(record)
+    for item in work:
+        entry = Config.plugin_registry.by_name(item["name"])
+        if entry is None:
+            raise ValueError("插件登记已变化，请重新预览")
+        records.append(entry)
+    return records
+
+
+async def preview_blockers(plan: dict) -> list[dict[str, str]]:
+    """只报告当前占用，实际执行仍独立复核两次。"""
+    from app.core import Plugin
+    from app.plugin.errors import PluginPrecheckError
+
+    records = _resolve_records(_work_items(plan))
     try:
         await Plugin._precheck_teardown(records)
     except PluginPrecheckError as error:
@@ -216,82 +212,26 @@ async def preview_blockers(plan: dict) -> list[dict[str, str]]:
     return []
 
 
-class BatchReservation:
-    """一次封口内由同一协程持有调用门和配置门，直到收齐执行决定或取消。"""
+@dataclass(frozen=True)
+class PreparedBatch:
+    """已落盘并完成在线备份的批次快照，不跨请求持锁。"""
 
-    def __init__(self, plan: dict, owner: str, lease: str, snapshot: BackupSnapshot):
-        self.snapshot = snapshot
-        self.plan = plan
-        self.owner = owner
-        self.lease = lease
-        loop = asyncio.get_running_loop()
-        self.ready = loop.create_future()
-        self.decision = loop.create_future()
-        self.worker = asyncio.create_task(self._run())
-
-    async def _run(self):
-        from app.core.change_drain import ChangeGate
-
-        try:
-            with ChangeGate.backup_window(self.owner):
-                return await run_batch(self.plan, execute=True, reservation=self)
-        except Exception as exc:
-            if not self.ready.done():
-                self.ready.set_exception(exc)
-                return None
-            raise
-        finally:
-            if not self.ready.done():
-                self.ready.set_exception(ValueError("本操作已执行过，不能重新备份"))
-            _reserved.pop(self.lease, None)
-
-    async def publish(self, root: Path):
-        from app.core.operation_backup import publish_backup
-
-        try:
-            await config_manager.flush()
-        except Exception as error:
-            raise BatchFlushError("配置刷盘未完成，请保留现场并修复") from error
-        plan = self.plan
-        current = plan_batch(
-            plan["operationId"],
-            plan["instanceId"],
-            plan["lock"],
-            plan["targets"],
-            plan["removals"],
-            plan["installs"],
-        )
-        if current != plan:
-            raise ValueError("配置或插件状态已变化，请重新预览")
-        backup = await asyncio.to_thread(
-            publish_backup, root, plan["operationId"], snapshot=self.snapshot
-        )
-        if not backup.get("sourceDigest"):
-            raise ValueError("归档时仍有写入，请重试")
-        receipt = _receipt_path(root, plan["operationId"])
-        receipt.parent.mkdir(exist_ok=True)
-        _save(
-            receipt,
-            {
-                "operationId": plan["operationId"],
-                "digest": plan["digest"],
-                "phase": "prepared",
-            },
-        )
-        self.ready.set_result(backup)
-        try:
-            async with asyncio.timeout(120):
-                return await self.decision
-        except TimeoutError:
-            return False
+    plan: dict[str, Any]
+    owner: str
+    lease: str
+    snapshot: BackupSnapshot
 
 
-_reserved: dict[str, BatchReservation] = {}
+_prepared: dict[str, PreparedBatch] = {}
 
 
 async def reserve_batch(
     root: Path, op: str, owner: str, lease: str, digest: str, instance: str
 ) -> dict:
+    from app.core import Plugin
+    from app.core.change_drain import ChangeGate
+    from app.core.operation_backup import publish_backup
+
     active = _record(_active_path(root))
     plan = dict(active["pluginBatch"]["lifecycle"])
     plan.pop("blockers", None)
@@ -302,19 +242,67 @@ async def reserve_batch(
         or plan["operationId"] != op
         or plan["instanceId"] != instance
         or plan["digest"] != digest
-        or lease in _reserved
+        or lease in _prepared
     ):
         raise ValueError("在线备份授权已失效")
-    job = BatchReservation(plan, owner, lease, BackupSnapshot.from_operation(active))
-    _reserved[lease] = job
-    return await asyncio.shield(job.ready)
+    receipt = _receipt_path(root, op)
+    if receipt.exists():
+        saved = json.loads(receipt.read_bytes())
+        if saved.get("phase") != "prepared":
+            raise ValueError("本操作已执行过，不能重新备份")
+    if Plugin._busy.locked():
+        raise ValueError("插件正在变更，请稍后重试")
+    records = _resolve_records(_work_items(plan))
+    snapshot = BackupSnapshot.from_operation(active)
+    with ChangeGate.backup_window(owner):
+        async with Plugin._busy:
+            await Plugin._precheck_teardown(records)
+            async with Plugin._pause_owners([r.uid for r in records]):
+                await Plugin._precheck_teardown(records)
+                await LogFlowSession.retry_unconfirmed_workers()
+                with LogFlowSession.block_new_shared_environment_readers():
+                    if LogFlowSession.has_shared_environment_readers():
+                        raise ValueError("独立进程仍在使用插件环境")
+                    async with config_manager.execution_gate():
+                        try:
+                            await config_manager.flush()
+                        except Exception as error:
+                            raise BatchFlushError(
+                                "配置刷盘未完成，请保留现场并修复"
+                            ) from error
+                        current = plan_batch(
+                            plan["operationId"],
+                            plan["instanceId"],
+                            plan["lock"],
+                            plan["targets"],
+                            plan["removals"],
+                            plan["installs"],
+                        )
+                        if current != plan:
+                            raise ValueError("配置或插件状态已变化，请重新预览")
+                        backup = await asyncio.to_thread(
+                            publish_backup, root, op, snapshot=snapshot
+                        )
+                        if not backup.get("sourceDigest"):
+                            raise ValueError("归档时仍有写入，请重试")
+                        receipt.parent.mkdir(exist_ok=True)
+                        _save(
+                            receipt,
+                            {
+                                "operationId": op,
+                                "digest": plan["digest"],
+                                "phase": "prepared",
+                            },
+                        )
+                        _prepared[lease] = PreparedBatch(plan, owner, lease, snapshot)
+                        return backup
 
 
 async def decide_batch(
     root: Path, op: str, lease: str, owner: str, digest: str
 ) -> dict:
-    job = _reserved.get(lease)
-    if not job:
+    prepared = _prepared.get(lease)
+    if prepared is None:
         receipt = _receipt_path(root, op)
         if receipt.exists():
             saved = json.loads(receipt.read_bytes())
@@ -326,35 +314,30 @@ async def decide_batch(
                 return saved
         raise ValueError("未找到同一租约的备份，禁止执行")
     if (
-        job.owner != owner
-        or job.plan["operationId"] != op
-        or job.plan["digest"] != digest
-        or not job.ready.done()
+        prepared.owner != owner
+        or prepared.plan["operationId"] != op
+        or prepared.plan["digest"] != digest
     ):
         raise ValueError("执行决定与预览或租约不一致")
-    if not job.decision.done():
-        from app.core.change_drain import ChangeGate
+    from app.core.change_drain import ChangeGate
 
-        ChangeGate.commit_lifecycle(owner, lease)
-        job.decision.set_result(True)
-    result = await asyncio.shield(job.worker)
-    if not result:
-        raise ValueError("本次准备已失效")
-    return result
+    ChangeGate.commit_lifecycle(owner, lease)
+    _prepared.pop(lease, None)
+    return await run_batch(prepared.plan, execute=True, snapshot=prepared.snapshot)
 
 
 async def cancel_reserved(owner: str, lease: str | None) -> None:
-    if not lease or not (job := _reserved.get(lease)) or job.owner != owner:
+    if not lease:
         return
-    if not job.decision.done():
-        job.decision.set_result(False)
-    await asyncio.shield(job.worker)
+    prepared = _prepared.get(lease)
+    if prepared is not None and prepared.owner == owner:
+        _prepared.pop(lease, None)
 
 
 async def run_batch(
-    plan: dict, *, execute: bool, reservation: BatchReservation | None = None
+    plan: dict, *, execute: bool, snapshot: BackupSnapshot | None = None
 ) -> dict:
-    """两次检查之间排空调用。执行凭据绑定已持久化的预览和归档。"""
+    """两次检查之间排空调用，并核对已持久化的预览与归档契约。"""
     from app.core import Config, Plugin
 
     root = Config.work_path
@@ -366,17 +349,10 @@ async def run_batch(
             if saved["digest"] != plan["digest"] or saved.get("operationId") != op:
                 raise ValueError("操作号已用于其他预览")
             return saved
-    work = [
-        item for item in plan["items"] if item["action"] not in ("install", "restore")
-    ]
+    work = _work_items(plan)
     if Plugin._busy.locked():
         raise ValueError("插件正在变更，请稍后重试")
-    records = []
-    for item in work:
-        entry = Config.plugin_registry.by_name(item["name"])
-        if entry is None:
-            raise ValueError("插件登记已变化，请重新预览")
-        records.append(entry)
+    records = _resolve_records(work)
     async with Plugin._busy:
         await Plugin._precheck_teardown(records)
         async with Plugin._pause_owners([r.uid for r in records]):
@@ -388,8 +364,6 @@ async def run_batch(
                 if not execute:
                     return {"digest": plan["digest"]}
                 async with config_manager.execution_gate():
-                    if reservation and not await reservation.publish(root):
-                        return {}
                     active = _record(_active_path(root))
                     backup = active["backup"]
                     if (
@@ -398,9 +372,9 @@ async def run_batch(
                         or active["kind"] != "online_plugin_batch"
                         or not backup.get("lifecycle")
                         or (
-                            reservation is not None
+                            snapshot is not None
                             and BackupSnapshot.from_operation(active).roots
-                            != reservation.snapshot.roots
+                            != snapshot.roots
                         )
                         or {
                             k: v
@@ -413,13 +387,11 @@ async def run_batch(
                         raise ValueError("未确认对应的执行计划")
                     written: set[Path] = set()
                     await config_manager.flush(written=written)
-                    snapshot = (
-                        reservation.snapshot
-                        if reservation
-                        else BackupSnapshot.from_operation(active)
+                    effective_snapshot = snapshot or BackupSnapshot.from_operation(
+                        active
                     )
                     current = await asyncio.to_thread(
-                        batch_digest, root, snapshot, written, unchanged=True
+                        batch_digest, root, effective_snapshot, written, unchanged=True
                     )
                     if not current or current != backup["beforeDigest"]:
                         raise ValueError("归档后数据发生变化，请重新预览")
@@ -431,35 +403,16 @@ async def run_batch(
                             {
                                 "name": i["name"],
                                 "action": i["action"],
-                                "status": "pending",
+                                "status": "done",
                                 "unloadHook": "not_mounted"
                                 if i["action"] == "unload" and not i["mounted"]
                                 else None,
                             }
                             for i in work
                         ],
-                        "success": False,
+                        "success": True,
                     }
                     _save(receipt, result)
-                    try:
-                        # 交接前已完成任务锁预检、调用排空与配置落盘；不执行进程内热重载或拆卸，
-                        # 变更由 Runtime 在新环境重启时统一生效。
-                        for status in result["items"]:
-                            status["status"] = "done"
-                        await config_manager.flush()
-                        result["success"] = True
-                    except Exception as exc:
-                        result["error"] = str(exc)
-                        result["cleanupErrors"] = list(getattr(exc, "__notes__", []))
-                        if exc.__cause__:
-                            result["cleanupErrors"].extend(
-                                getattr(exc.__cause__, "__notes__", [])
-                            )
-                        for row in result["items"]:
-                            if row["status"] in ("started", "checking"):
-                                row["status"] = "failed"
-                    _save(receipt, result)
-                    if snapshot and result["success"]:
-                        _pending_snapshots.clear()
-                        _pending_snapshots[root.resolve()] = (op, snapshot)
+                    _pending_snapshots.clear()
+                    _pending_snapshots[root.resolve()] = (op, effective_snapshot)
                     return result

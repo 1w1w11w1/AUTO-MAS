@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "関連付けなし",
   "core.scripts.noDescription": "説明がありません",
   "core.scripts.optionsLoadFailed": "選択肢を読み込めませんでした",
+  "core.scripts.orderCorrupted": "ローカルの並び順データが破損しているため、既定の順序で表示しています",
+  "core.scripts.orderReset": "並び順をリセット",
   "core.scripts.searchAria": "スクリプトとアカウントを検索",
   "core.scripts.searchPlaceholder": "スクリプト名・アカウント名・ID で検索",
   "core.scripts.template.unknownAuthor": "作者不明",

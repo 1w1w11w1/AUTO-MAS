@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "Inte länkad",
   "core.scripts.noDescription": "Ingen beskrivning",
   "core.scripts.optionsLoadFailed": "Misslyckades med att ladda alternativ",
+  "core.scripts.orderCorrupted": "Den lokala sorteringsdatan är skadad; visar standardordningen i stället",
+  "core.scripts.orderReset": "Återställ ordning",
   "core.scripts.searchAria": "Sök skript och konton",
   "core.scripts.searchPlaceholder": "Sök efter skript eller kontonamn / ID",
   "core.scripts.template.unknownAuthor": "Okänd författare",

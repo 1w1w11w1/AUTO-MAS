@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "Nicht verbunden",
   "core.scripts.noDescription": "Keine Beschreibung",
   "core.scripts.optionsLoadFailed": "Fehler beim Laden von Optionen",
+  "core.scripts.orderCorrupted": "Die lokale Reihenfolge ist beschädigt; es wird die Standardreihenfolge angezeigt",
+  "core.scripts.orderReset": "Reihenfolge zurücksetzen",
   "core.scripts.searchAria": "Skripte und Konten durchsuchen",
   "core.scripts.searchPlaceholder": "Suche nach Skript oder Kontoname / ID",
   "core.scripts.template.unknownAuthor": "Unbekannter Autor",

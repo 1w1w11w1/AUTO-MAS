@@ -315,9 +315,8 @@ def triggers(monkeypatch):
 
         return run
 
-    for field in ("enable", "disable", "reload", "uninstall"):
+    for field in ("enable", "disable"):
         monkeypatch.setattr(PluginRecord, "on_" + field, handler(field))
-    monkeypatch.setattr(PluginMeta, "on_install", handler("install"))
     background = BackgroundTaskRegistry()
     monkeypatch.setattr(
         config_manager,
@@ -410,11 +409,11 @@ def test_remote_can_still_switch_installed_plugins(remote, triggers, field):
     assert triggers[2] == [field]
 
 
-@pytest.mark.parametrize("field", ["install", "uninstall"])
-def test_desktop_plugin_changes_are_unchanged(triggers, field):
+@pytest.mark.parametrize("field", ["install", "uninstall", "reload"])
+def test_desktop_retired_plugin_triggers_are_rejected(triggers, field):
     desktop = FastAPI()
     desktop.include_router(plugin_api.router)
     with TestClient(desktop) as client:
         result = write_trigger(client, triggers, field, headers={})
-        assert result["code"] == 200, result
-    assert triggers[2] == [field]
+        assert result["code"] == 409, result
+    assert triggers[2] == []

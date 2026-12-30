@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "Not linked",
   "core.scripts.noDescription": "No description",
   "core.scripts.optionsLoadFailed": "Failed to load options",
+  "core.scripts.orderCorrupted": "Local script order data is corrupted; showing the default order instead",
+  "core.scripts.orderReset": "Reset order",
   "core.scripts.searchAria": "Search scripts and accounts",
   "core.scripts.searchPlaceholder": "Search by script or account name / ID",
   "core.scripts.template.unknownAuthor": "Unknown author",

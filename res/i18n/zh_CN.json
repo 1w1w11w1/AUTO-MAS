@@ -1880,6 +1880,8 @@
   "core.scripts.noAssociation": "不关联",
   "core.scripts.noDescription": "暂无描述信息",
   "core.scripts.optionsLoadFailed": "选项加载失败",
+  "core.scripts.orderCorrupted": "本地托管顺序数据已损坏，已暂时按默认顺序显示",
+  "core.scripts.orderReset": "重置本地顺序",
   "core.scripts.searchAria": "搜索托管或账号",
   "core.scripts.searchPlaceholder": "搜索托管或账号名称、ID",
   "core.scripts.template.unknownAuthor": "未知作者",
