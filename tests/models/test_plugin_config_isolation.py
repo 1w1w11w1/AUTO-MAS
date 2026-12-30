@@ -5,7 +5,7 @@ from typing import Annotated, Self
 from uuid import uuid4
 
 import pytest
-from pydantic import Field, model_serializer, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from app.config import (
     ConfigAggregateError,
@@ -113,13 +113,12 @@ class LinkedFields(ConfigGroup):
     label: str = ""
     untouched: bool = False
 
-    @model_validator(mode="after")
-    def check_name(self) -> Self:
-        if self.name == "invalid":
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        if value == "invalid":
             raise ValueError("名称不合法")
-        if self.name == "implicit":
-            object.__setattr__(self, "label", self.name.upper())
-        return self
+        return value
 
 
 class LinkedEntry(ConfigEntry):
@@ -149,11 +148,10 @@ async def test_linked_edit_does_not_materialize_legacy_collection(tmp_path):
     await scripts.activate()
     entry = scripts[uid]
     async with config_manager.transaction():
-        for bad_name in ("invalid", "implicit"):
-            entry.info.name = bad_name
-            with pytest.raises(ConfigAggregateError):
-                await entry.commit()
-            assert entry.info.name == entry.info.label == ""
+        entry.info.name = "invalid"
+        with pytest.raises(ConfigAggregateError):
+            await entry.commit()
+        assert entry.info.name == entry.info.label == ""
     await config_manager.flush()
     assert io.read_dict_file(path) == document
     async with config_manager.transaction():
@@ -673,3 +671,59 @@ async def test_plugin_serializer_cannot_expand_write_scope(tmp_path):
     assert root.info.name == "old"
     await config_manager.flush()
     assert path.read_bytes() == original
+
+
+def test_config_models_reject_after_model_validator():
+    """ConfigGroup 与 ConfigEntry 在类定义阶段直接拒绝 @model_validator(mode='after')，允许 mode='before'。"""
+    with pytest.raises(TypeError, match="mode='after'"):
+
+        class BadGroup(ConfigGroup):
+            value: int = 0
+
+            @model_validator(mode="after")
+            def check(self) -> Self:
+                return self
+
+    with pytest.raises(TypeError, match="mode='after'"):
+
+        class BadEntry(ConfigEntry):
+            info: Settings = Field(default_factory=Settings)
+
+            @model_validator(mode="after")
+            def check(self) -> Self:
+                return self
+
+    class GoodGroup(ConfigGroup):
+        value: str = ""
+
+        @model_validator(mode="before")
+        @classmethod
+        def normalize(cls, data: object) -> object:
+            return data
+
+    assert GoodGroup().value == ""
+
+
+@pytest.mark.asyncio
+async def test_single_field_validation_failure_leaves_zero_dirty_state_and_zero_signals(
+    tmp_path,
+):
+    path = tmp_path / "single-fail.yaml"
+    entry = LinkedEntry.build(file=path)
+    await entry.activate()
+    await config_manager.flush()
+    before = path.read_bytes()
+    seen: list[tuple[str, str, object]] = []
+
+    def on_set(sender, event):
+        seen.append((event.group, event.field, event.value))
+
+    entry.connect(on_set, kind="set")
+
+    entry.info.name = "invalid"
+    with pytest.raises(ConfigAggregateError, match="名称不合法"):
+        await entry.commit()
+    assert entry.info.name == ""
+    assert seen == []
+    await config_manager.flush()
+    assert path.read_bytes() == before

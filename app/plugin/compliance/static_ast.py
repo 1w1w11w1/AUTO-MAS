@@ -30,6 +30,18 @@ from .sdk_manifest import (
 
 GAME_PLUGIN_BASES = {"GameAdapterPlugin"}
 GAME_CONTROL_BASES = {"GameControl", "EmulatorControl", "ClientControl"}
+CONFIG_MODEL_BASES = {
+    "ConfigGroup",
+    "ConfigTableColumn",
+    "ConfigEntry",
+    "PluginConfig",
+    "ScriptEntry",
+    "UserEntry",
+    "PlanEntry",
+    "GameEntry",
+    "GameDeviceEntry",
+    "ToolEntry",
+}
 
 LIFECYCLE_HOOKS = {
     "pre_enable",
@@ -820,44 +832,37 @@ class BoundaryVisitor(ast.NodeVisitor):
                         "支持 __init__(self, config=None) 或兼容 config=entry 关键字参数",
                     )
 
-    def _audit_group_validator(
+    def _audit_config_model_validator(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef
     ) -> None:
-        """仅检查 SDK 配置组的实例校验器，不限制插件独立的 Pydantic 模型。"""
-        if not any(
-            self.resolve(d) == "pydantic.model_validator" for d in node.decorator_list
-        ):
-            return
-        args = node.args.posonlyargs + node.args.args
-        if not args or args[0].arg == "cls":
-            return
-        receiver = args[0].arg
-        for item in ast.walk(node):
-            if isinstance(item, ast.Attribute) and isinstance(
-                item.ctx, (ast.Store, ast.Del)
-            ):
-                target = item.value
-            elif (
-                isinstance(item, ast.Call)
-                and item.args
-                and self.resolve(item.func)
-                in {"setattr", "builtins.setattr", "object.__setattr__", "delattr"}
-            ):
-                target = item.args[0]
-            else:
+        """导入前静态拦截配置模型的 @model_validator(mode='after')，与运行期禁令对齐。"""
+        for dec in node.decorator_list:
+            dec_fn = dec.func if isinstance(dec, ast.Call) else dec
+            if self.resolve(dec_fn) != "pydantic.model_validator":
                 continue
-            if isinstance(target, ast.Name) and target.id == receiver:
+            mode: str | None = None
+            if isinstance(dec, ast.Call):
+                for kw in dec.keywords:
+                    if (
+                        kw.arg == "mode"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        mode = kw.value.value
+            if mode != "before":
                 self.issue(
-                    item,
+                    dec,
                     "BASE-S15",
-                    "CONFIG_VALIDATOR_WRITE",
-                    "配置组校验器直接修改实例，可能绕过事务和字段权限",
-                    "校验失败请抛出 ValueError。联动写入使用显式事务，旧数据修正放入迁移流程",
+                    "CONFIG_VALIDATOR_CONTRACT",
+                    "配置模型禁止声明 @model_validator(mode='after')",
+                    "请改为单字段 @field_validator、@model_validator(mode='before') 归一或运行前检查",
+                    severity="BLOCKER",
+                    symbol=node.name,
                 )
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        if "ConfigGroup" in self.bases:
-            self._audit_group_validator(node)
+        if self.bases & CONFIG_MODEL_BASES:
+            self._audit_config_model_validator(node)
         for expr in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]:
             if expr is not None:
                 self.visit(expr)

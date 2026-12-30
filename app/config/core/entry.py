@@ -248,6 +248,12 @@ class ConfigEntry(ConfigNode):
     @classmethod
     def __pydantic_init_subclass__(cls, **kwargs: object) -> None:
         super().__pydantic_init_subclass__(**kwargs)
+        for name, decorator in cls.__pydantic_decorators__.model_validators.items():
+            if decorator.info.mode == "after":
+                raise TypeError(
+                    f"{cls.__name__}.{name}: 配置条目禁止声明 @model_validator(mode='after')，"
+                    "请改为单字段 @field_validator、mode='before' 归一或运行前检查"
+                )
         group_fields: list[str] = []
         collection_fields: list[str] = []
         ref_specs: dict[tuple[str, str], RefField] = {}
@@ -686,18 +692,13 @@ class ConfigEntry(ConfigNode):
                 changes.append(
                     (group_name, field_name, group.__dict__.get(field_name), value)
                 )
-                if kind == StageKind.FIELD_PATCH:
-                    object.__setattr__(group, field_name, value)
         errors: list[Exception] = []
         for group_name, field_name, _, value in changes:
             group = target.__dict__[group_name]
             try:
-                if self._is_workspace and type(group)._has_custom_validators():
-                    group._validate_single_write(field_name, value, self)
-                else:
-                    group.__pydantic_validator__.validate_assignment(
-                        group, field_name, value, context={"entry": self}
-                    )
+                group.__pydantic_validator__.validate_assignment(
+                    group, field_name, value, context={"entry": self}
+                )
             except ValidationError as exc:
                 errors.append(
                     ConfigAggregateError([exc], field_path=(group_name, field_name))
@@ -724,28 +725,11 @@ class ConfigEntry(ConfigNode):
         task_write = not use_init and _under_task_writes(self)
         if task_write:
             _require_task_result_entry(self)
-        # 普通配置编辑先在独立候选上联合校验，不开启写事务、不发布信号。
-        # 初始化与自动任务保留各自的上下文及权限核对。
-        preview = None
-        if not use_init and not task_write:
-            preview = self._make_workspace_shell(self.effective)
-            for name in self._cfg_group_fields:
-                object.__setattr__(preview.__dict__[name], "_entry", preview)
-            changes = preview._validate_patch(patch, op.kind)
 
-        async with config_manager.transaction(
-            new_boundary=task_write or preview is not None
-        ):
+        async with config_manager.transaction(new_boundary=not use_init):
             self._build_workspace()
             before = _capture_task_values(self) if task_write else None
-            if preview is None:
-                changes = self._validate_patch(patch, op.kind)
-            else:
-                for group_name, field_name, _, _ in changes:
-                    value = preview.__dict__[group_name].__dict__[field_name]
-                    object.__setattr__(
-                        self.effective.__dict__[group_name], field_name, value
-                    )
+            changes = self._validate_patch(patch, op.kind)
             if not task_write:
                 signals = [(group, name, old) for group, name, old, _ in changes]
             else:
@@ -834,13 +818,9 @@ class ConfigEntry(ConfigNode):
         values = dict(data)
         supplied = {}
         for name in self._cfg_group_fields:
-            group = self.effective.__dict__[name]
             if name not in data:
-                # 未改的分组也参与跨组校验，但不把已加载的旧配置当成新输入再做字段校验。
-                # 冷态 Entry 会重新绑定分组，不能直接传入热态实例。
-                values[name] = group.model_copy()
-                values[name].model_fields_set.clear()
                 continue
+            group = self.effective.__dict__[name]
             fields = data[name]
             if not isinstance(fields, dict):
                 continue
@@ -982,12 +962,6 @@ class ConfigEntry(ConfigNode):
             else await self._activate_fields(payload)
         )
 
-        if not errors:
-            try:
-                self.validate_update({})
-            except ValidationError as exc:
-                errors.append(exc)
-
         # 嵌套 Collection：标准 activate（pending_payload）
         for cname in self._cfg_collection_fields:
             col = cast(ConfigCollection[ConfigNode], self.__dict__[cname])
@@ -1080,27 +1054,6 @@ class ConfigEntry(ConfigNode):
                 errors.append(error)
                 continue
             group_values = group_values or {}
-            # 有组级约束的配置必须按保存时的完整组合恢复，不能与默认值交叉校验。
-            if group_values and type(group).__pydantic_decorators__.model_validators:
-                try:
-                    async with config_manager.transaction(new_boundary=not fail_fast):
-                        candidate = type(group).model_validate(group_values)
-                        values = {
-                            name: candidate.__dict__[name]
-                            for name, field in type(group).model_fields.items()
-                            if not is_reactive_model_field(field)
-                        }
-                        self._stage(
-                            StagedOp(
-                                kind=StageKind.FIELD_PATCH, payload={gname: values}
-                            )
-                        )
-                        await self.commit()
-                except Exception as exc:  # noqa: BLE001
-                    if fail_fast:
-                        raise
-                    errors.append(exc)
-                continue
             for field_name, fld in type(group).model_fields.items():
                 if is_reactive_model_field(fld):
                     continue

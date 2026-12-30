@@ -1,6 +1,6 @@
 # AUTO-MAS 插件隔离与最小阻塞总设计
 
-待评审 · `refactor/plugin-isolation` · 行为对照基线 `0bd75c059`。下文“分支现状”描述已检查的工作区，其余章节定义目标。直接查看[实施顺序](#implementation)或[合入条件](#acceptance)。
+待评审 · `refactor/plugin-isolation` · 已同步 `origin/dev`（含 `#2887`、`#2880`、`#2907` 等提交）。下文“分支现状”描述已检查的工作区，其余章节定义目标。直接查看[实施顺序](#implementation)或[合入条件](#acceptance)。
 
 **[A2 读写对照实验与 A3 接口评审](config-ownership.md)** · 暂停扩展 A3，先用共享集合与独立设置验证同一条写入路径。业务模型只提交明确操作，保存器从磁盘原文应用变更。现有 A2 作为对照，验收后只保留一条插件配置写入路径。
 
@@ -20,11 +20,11 @@
 
 | 范围 | 已有基础 | 尚未解决 |
 | --- | --- | --- |
-| 配置 | A2 实验已让托管、计划、游戏、工具集合和插件专属 YAML 共用按操作保存。已验证无编辑不改写已有文件、嵌套账号、真实密文、外部冲突和失败重试 | A3 仍需验证真实配套包、SDK 授权、存量迁移与跨文件恢复 |
-| 插件 | 已移除旧 Python 安装器、`PluginManager.reload()`、`reload_type()` 和在线批次拆卸。启停可记录下次意愿 | 启动仍先导入再判断启用。普通配置诊断和候选验收按插件名混合，曾复现停用插件因旧托管引用验收失败。源码监听仍标记变化 |
-| 桌面 | 已有后端重启入口、本地托管排序和部分恢复界面 | 菜单仍有初始化限制。后端失联时写入停用目标、下次启动导入前消费、失败后重试需要联合验证 |
+| 配置与校验 | Phase 1 已将全仓 `persist_path` 根统一到 `FileEdits` 按操作落盘，验证无编辑不改写已有文件、嵌套账号、密文、外部冲突与失败重试；Phase 2 已补齐旧版迁移存在不可用记录时保留数据库版本检查点（不静默推进到 `v2.5`）及 API 不可用记录安全拦截；Phase 3 已落地 C-min 校验契约：`ConfigGroup`/`ConfigEntry` 类定义期与静态规则 `BASE-S15` 禁止 `@model_validator(mode="after")`，保留单字段 `validate_assignment`、`transaction(new_boundary=True)` 原子回滚与 `_write_fields` 越界拦截，移除 `preview`/跨组克隆/单写隔离负担 | A3 仍需验证真实配套包、SDK 授权、存量迁移与跨文件恢复；主仓插件中的 3 处 `mode="after"`（`SignFlow`、`MaaEnd`、`ZzzOd`）待在插件侧同步迁移 |
+| 插件与退出 | Phase 2 已移除旧 Python 安装器、`PluginManager.reload()`、`reload_type()`、`SourceWatcher`、`on_reload`/`on_uninstall`/`on_install` 纯抛错触发器壳，以及 `batch_lifecycle` 中旧 DFS/`cascade`/120s Future 持锁窗口（保留 `#2887` 双目录备份契约与 `ChangeGate` 排空刷盘）；B1 已在 `load()` 导入前排除停用插件，并将 `required.py` 的候选批次验收与存量配置诊断按来源拆开；Phase 3 已收口 4 处退出路径（dev 留驻前过期清理与已提交封口阻断、WS `core.close` 禁非 `normal` 理由、`update_restart` 只读排空单点收口、删除死入口 `request_exit()`） | 下游真实插件 wheel 与受管 Runtime 端到端联调（B2/R） |
+| 桌面 | 已有后端重启入口、损坏自愈的本地托管排序（`scriptOrder.ts` 回退后端顺序并提示重置）和部分恢复界面 | 菜单仍有初始化限制。后端失联时写入停用目标、下次启动导入前消费、失败后重试需要联合验证（C1/C2） |
 
-历史检查点只证明当时的样本通过。上轮还发现退出流程读取已移除的 `ActiveChange.source`，以及旧安装和受控插件测试与新入口不一致。忙碌期间升级、卸载的回归已切到 Runtime 批次预检。合入前逐项复验，不能按旧报告放行。
+合入前仍须在真实 `.venv` 与隔离数据目录补跑子进程启动、真实发行包和桌面端到端验收，不能按局部回归报告直接放行。
 
 ## 二、设计理念
 
@@ -103,7 +103,7 @@ flowchart TB
 | 步骤 | 代码位置 | 必须满足的约束 |
 | --- | --- | --- |
 | 读取 | `app/config/core/collection.py`、`app/config/fields/ref.py` | 记录文件摘要，逐条激活。单条失败隔离初始化副作用。读取、补默认值和注册类型都不产生持久化修改 |
-| 校验 | `entry.py`、`group.py`、`collection.py` | 复用 `StagedOp` 表达输入。前端提示不能代替后端授权。用只读候选值校验，保留省略、空值、零、假值和删除的区别 |
+| 校验 | `entry.py`、`group.py`、`collection.py` | 复用 `StagedOp` 与单字段 `validate_assignment` 表达校验。`ConfigGroup`/`ConfigEntry` 禁止声明 `@model_validator(mode="after")`（类定义期与 `BASE-S15` 双重拦截），仅允许单字段 `@field_validator`、`mode="before"` 归一或运行前检查；依赖 `transaction(new_boundary=True)` 保证失败零脏状态、零信号 |
 | 执行 | `entry.py`、`collection.py`、`dual_key.py` | 字段使用校验通过后的实际值，按已有别名、加密和持久化规则编码。集合在操作发生时明确记录增删及索引变化 |
 | 提交 | `app/config/core/manager.py` 的 `TransactionContext` 和 `COMMIT` | 子事务只向父级合并。最外层同步发布模型、待写操作和修订，再通知 UI |
 | 写盘 | `node.py`、`manager.py` 的防抖保存与 `flush()` | 只写已提交的固定修订。核对文件基线，同目录临时文件写完后原子替换。外部冲突不覆盖，写盘失败保留旧文件和待保存修订，后续修订继续排队 |
@@ -170,7 +170,7 @@ sequenceDiagram
 | A1 已有样本 | [配置隔离回归](../../tests/models/test_plugin_config_isolation.py) | A、B、C 混装。从相同初始文件分别只读、改 A 名称、重排。预期无变化、仅名称、仅索引。B 不可用，C 保持空记录 |
 | [A2 对照实验已落地](config-ownership.md) | `app/config/core/` 下的事务、字段、集合和双键集合 | 固定原有两个数据丢失样本，核对字段、增删、重排、设备占位和嵌套事务。临时探针另验换类型回滚和同一事务删除重建 |
 | **[A3 暂缓](config-ownership.md)** | `app/config/core/`、插件管理与 SDK、`app/core/config/{manager,upgrade}.py`、引用、加密 | 有无独立设置的插件均可编辑自身数据，越权无效。共享与独立根无编辑不改写，嵌套账号、真实密文、历史迁移、文件冲突与恢复通过 |
-| B1 启动 | `app/core/plugin/{manager,required,extensions,batch_lifecycle}.py`、`app/api/update.py` | 停用插件顶层代码未执行，有旧引用仍能按停用意愿验收。核对 `precheck_core_bump`、受控安装权限和退出流程 |
+| B1 启动（已落地） | `app/core/plugin/{manager,required,extensions,batch_lifecycle}.py`、`app/core/lifecycle.py`、`app/core/config/upgrade.py` | 停用插件在 `load()` 前排除且顶层代码 0 执行；候选验收与配置诊断按来源拆开；旧版升级遇不可用记录保留版本检查点；退出流程完成 4 处收口 |
 | B2 接 B1 | Electron 的 `backendService`、`startupOperation`、Runtime 接管程序 | 后端卡死仍可记录目标。进程退出后按目标启动，中断重试不重复执行、不混用环境 |
 | C1 桌面 | `App.vue`、`AppLayout.vue`、路由、插件中心和本地文案 | 不连接后端也能导航。接 B2 后能停用、撤销、重启和重连 |
 | C2 接 A3、B1 | 托管、队列、计划、游戏绑定、API 和事件 | 不可用项可见、可解除。档期自动保存。展示顺序不影响业务。更新接口后通过生成器同步前端 |

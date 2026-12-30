@@ -68,47 +68,6 @@ class _GameBindingFields(ConfigGroup):
         reference = type(entry)._cfg_ref_specs.get(("game", "game_id"))
         if reference is not None and not reference.accepts(game):
             raise ValueError("所选游戏目标类型不符合配置要求")
-        from app.core import Config, GameManager
-
-        if GameManager.game_type_key(game) == "avd":
-            script = entry
-            if isinstance(entry.game, AccountGameBinding):
-                script = entry.parent.parent if entry.parent is not None else None
-            if not isinstance(
-                script, GameBindingOwner
-            ) or not Config.script_supports_mod_avd(script):
-                raise ValueError("当前专项不支持 ModAVD")
-        return value
-
-    @field_validator("device_id")
-    @classmethod
-    def validate_device(cls, value, info: ValidationInfo):
-        entry = (info.context or {}).get("entry")
-        if (
-            value == "-"
-            or entry is None
-            or entry.activation_state == NodeState.INACTIVE
-        ):
-            return value
-        # 盘上已有的绑定加载时放行：目标已删除（ref 回落为「-」）、设备已不存在
-        # 或是墓碑（托管配置保存后删掉的实例），都由宿主随后规整；在这里拒绝
-        # 会让整条托管读不进来。用户保存时照旧拒绝。
-        loading = entry.activation_state == NodeState.INITIALIZING
-        game_id = info.data.get("game_id")
-        if game_id == "@parent":
-            parent = entry.parent.parent if entry.parent is not None else None
-            game_id = (
-                parent.game.game_id if isinstance(parent, GameBindingOwner) else "-"
-            )
-        if game_id is None or game_id == "-":
-            if loading and game_id == "-":
-                return value
-            raise ValueError("选择设备前须先选择游戏目标")
-        game = config_manager.get_collection("games").get(game_id)
-        if game is None or value not in game.devices:
-            if loading:
-                return value
-            raise ValueError("设备不属于所选游戏目标")
         return value
 
 
@@ -137,21 +96,6 @@ class AccountGameBinding(_GameBindingFields):
             on_delete_callback=clear_deleted_target,
         ),
     ] = Field(default="-", description="游戏目标；@parent 继承托管，- 不订阅")
-
-    @field_validator("game_id")
-    @classmethod
-    def validate_parent_binding(cls, value, info: ValidationInfo):
-        entry = (info.context or {}).get("entry")
-        if (
-            value != "@parent"
-            or entry is None
-            or entry.activation_state == NodeState.INACTIVE
-        ):
-            return value
-        parent = entry.parent.parent if entry.parent is not None else None
-        if not isinstance(parent, GameBindingOwner) or parent.game.game_id == "-":
-            raise ValueError("托管未选择游戏，账号不能继承")
-        return value
 
 
 class GameBindingOwner(ConfigEntry):

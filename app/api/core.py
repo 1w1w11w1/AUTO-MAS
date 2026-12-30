@@ -619,8 +619,15 @@ class CloseIn(BaseModel):
     reason: ExitReason = "normal"
 
 
-@Commands.register("core.close")
-async def _request_close(reason: ExitReason = "normal") -> OutBase:
+@Commands.register("core.close", params=CloseIn)
+async def _request_close(body: CloseIn | None = None) -> OutBase:
+    reason: ExitReason = body.reason if body is not None else "normal"
+    if reason != "normal":
+        return OutBase(
+            code=403,
+            status="error",
+            message="仅允许通过本地控制接口发起重启或更新退出",
+        )
     try:
         return await _close_response(reason)
     except ChangeConflict as error:
@@ -656,27 +663,6 @@ async def close(request: Request, body: CloseIn | None = None) -> OutBase:
         if body.reason == "update_restart" and lease_id is not None:
             with _change_conflicts():
                 ChangeGate.check_update_exit(lease_id)
-    if (
-        body is not None
-        and body.reason == "update_restart"
-        and ShutdownCoordinator.exit_reason is None
-    ):
-        if ChangeGate.active is None:
-            raise HTTPException(
-                409,
-                detail={
-                    "reason": "change_not_sealed",
-                    "message": "尚未封口环境变更，无法执行更新退出。",
-                },
-            )
-        if not ChangeGate.is_drained:
-            raise HTTPException(
-                409,
-                detail={
-                    "reason": "change_not_drained",
-                    "message": "仍有任务正在执行或收尾，请等待排空后再更新重启。",
-                },
-            )
     reason = body.reason if body else "normal"
     if body is None and ChangeGate.active and ChangeGate.active.update_exit_prepared:
         # 旧 Runtime 的 stdin.shutdown 随后会发送无请求体的关闭请求。

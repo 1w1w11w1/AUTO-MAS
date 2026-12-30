@@ -14,7 +14,6 @@ from pydantic import (
     ValidationError,
     field_validator,
     model_serializer,
-    model_validator,
 )
 
 from app.config import (
@@ -107,41 +106,7 @@ class ScheduledAccount(UserEntry):
         start: int = 8
         end: int = 12
 
-        @model_validator(mode="after")
-        def check_interval(self):
-            if self.start >= self.end:
-                raise ValueError("开始时间必须早于结束时间")
-            return self
-
     schedule: Schedule = Field(default_factory=Schedule)
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-async def test_editor_validates_complete_schedule_and_reopens_it(tmp_path, reverse):
-    class Account(ScheduledAccount):
-        pass
-
-    observed = []
-
-    @Account.connect(kind="set", group="schedule", field="start")
-    def record_interval(sender, _event):
-        observed.append((sender.schedule.start, sender.schedule.end))
-
-    path = tmp_path / "account.yaml"
-    account = Account.build(file=path)
-    await account.activate()
-    times = {"end": 18, "start": 14} if reverse else {"start": 14, "end": 18}
-    await _update_config_entry(account, {"schedule": times})
-    assert observed == [(14, 18)]
-    await config_manager.flush()
-    reopened = Account.build(payload=config_io.read_dict_file(path))
-    await reopened.activate(fast_init=reverse)
-    assert (reopened.schedule.start, reopened.schedule.end) == (14, 18)
-    await _update_config_entry(reopened, {"schedule": {"start": 15}})
-    assert (reopened.schedule.start, reopened.schedule.end) == (15, 18)
-    with pytest.raises(ValidationError, match="开始时间"):
-        await _update_config_entry(reopened, {"schedule": {"end": 13}})
-    assert (reopened.schedule.start, reopened.schedule.end) == (15, 18)
 
 
 class LimitedAccount(UserEntry):
@@ -259,15 +224,6 @@ async def test_recheck_dependent_fields_in_groups_touched_by_signal():
     assert (account.limits.minimum, account.limits.maximum) == (8, 12)
 
 
-async def test_omitted_group_keeps_current_bounds_without_submitting_them():
-    account = LimitedAccount.build(limits={"minimum": 7})
-    await account.activate()
-    patch = account.validate_update({"info": {"name": "new"}})
-    assert patch.limits.minimum == 7
-    assert not patch.limits.model_fields_set
-    assert account.limits.model_fields_set == {"minimum"}
-
-
 async def test_recheck_latest_bounds_after_async_preparation():
     started, resume = asyncio.Event(), asyncio.Event()
 
@@ -305,29 +261,6 @@ async def test_partial_edit_revalidates_dependent_field_against_current_values()
     with pytest.raises(ValidationError, match="最大值不能小于最小值"):
         await _update_config_entry(account, {"limits": {"minimum": 7}})
     assert (account.limits.minimum, account.limits.maximum) == (2, 6)
-
-
-async def test_editor_validates_against_saved_values_across_groups():
-    class Account(ScheduledAccount):
-        class Limits(ConfigGroup):
-            latest: int = 12
-
-        limits: Limits = Field(default_factory=Limits)
-
-        @model_validator(mode="after")
-        def enforce_limit(self):
-            if self.schedule.end > self.limits.latest:
-                raise ValueError("时间超出上限")
-            return self
-
-    account = Account.build()
-    await account.activate()
-    await _update_config_entry(account, {"limits": {"latest": 20}})
-    await _update_config_entry(account, {"schedule": {"start": 14, "end": 18}})
-    with pytest.raises(ValidationError, match="时间超出上限"):
-        await _update_config_entry(account, {"limits": {"latest": 16}})
-    assert account.limits.latest == 20
-    assert account.schedule.end == 18
 
 
 async def test_overridden_update_prepares_only_patch_then_commits_together(tmp_path):

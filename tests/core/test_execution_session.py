@@ -719,7 +719,7 @@ async def test_real_l3_replays_validation_and_derived_result(
         """import asyncio
 from pathlib import Path
 from typing import Annotated
-from pydantic import Field, model_validator
+from pydantic import Field
 from app.config import ConfigAggregateError, ConfigCollection, ConfigGroup, collection
 from app.config.task_fields import _TaskField
 from app.execution_session.services import is_worker
@@ -739,27 +739,19 @@ class Runtime(ConfigGroup):
     derive_on_host: Annotated[bool, _TaskField.INPUT] = False
     host_multiplier: Annotated[int, _TaskField.HOST] = 0
 
-    @model_validator(mode="after")
-    def derive_result(self, info):
-        if (info.context or {}).get("entry") is None:
-            return self
-        if self.__dict__["derive_on_host"]:
-            # 这项宿主配置不下发，分身无结果差量，宿主却会另行算出一个值。
-            multiplier = self.__dict__["host_multiplier"]
-        elif is_worker():
-            # 模拟只存在于分身的本轮读数，宿主不能靠重跑校验补回漏传。
-            multiplier = 3
-        else:
-            return self
-        object.__setattr__(
-            self, "derived_result", self.__dict__["checkpoint"] * multiplier
-        )
-        return self
-
 
 class SyntheticUserConfig(UserEntry):
     notify: Reports = Field(default_factory=Reports)
     result: Runtime = Field(default_factory=Runtime)
+
+
+@SyntheticUserConfig.connect(kind="set", group="result", field="checkpoint")
+async def derive_result_on_host(sender, event):
+    if is_worker() or not sender.result.derive_on_host:
+        return
+    # 模拟宿主侧订阅按仅存于宿主的配置额外改写结果字段，应被主进程拒绝并回滚。
+    sender.result.derived_result = event.value * sender.result.host_multiplier
+    await sender.commit()
 
 
 class SyntheticScriptConfig(ScriptEntry):
@@ -787,6 +779,8 @@ class SyntheticWorker(AutoProxyWorker):
         result = self.user_config.result
         assert result.host_multiplier == 0
         result.checkpoint = 7
+        if not result.derive_on_host:
+            result.derived_result = 21
         await self.user_config.commit()
         assert result.derived_result == (0 if result.derive_on_host else 21)
         await self.user_info.set_state(status="完成")

@@ -40,10 +40,9 @@ PLUGIN = ExampleAdapterPlugin
 `BasePlugin` 支持的核心声明与钩子：
 
 - 依赖与能力：`requires`、`wants`、`provides_services`、`config_class`、`api_router`。
-- 生命周期钩子：`pre_unload()`、`teardown_blockers()`、`on_enable()`、`on_reload()`、`on_disable()`、`on_unload()`、`on_teardown()`、`on_fail_cleanup(...)`。
-- 宿主在途调用由 `app/plugin/calls.py::CallGate` 保护；重载与停用前会对整棵依赖树调用两轮 `teardown_blockers()`，任一返回非空即拒绝操作。
-- 重载预检被拒绝时保留全部配置。重载结束时，宿主会移除本次已拆卸且未恢复的扩展所登记的托管、计划表、游戏或工具配置，包括因上游失败而跳过恢复的下游。已恢复分支保留原配置，失败分支保留下次启动的启用意图。
-- **禁止**在模块导入期触发宿主初始化或持有无法在 `on_disable` / `on_unload` 释放的全局资源。
+- 生命周期钩子：`pre_unload()`、`teardown_blockers()`、`on_enable()`、`on_reload()`、`on_disable()`、`on_unload()`、`on_teardown()`、`on_fail_cleanup(...)`。当前版本插件启停、装卸与升级统一在重启后生效，旧进程不再触发在线热重载或在线拆卸回调，SDK 公开钩子按兼容契约保留。
+- 宿主在途调用由 `app/plugin/calls.py::CallGate` 保护；批次交接与停用前会对相关实例调用 `teardown_blockers()`，任一返回非空即拒绝操作。
+- **禁止**在模块导入期触发宿主初始化或持有无法在 `on_disable` / `on_unload` 释放的全局资源。停用插件在启动阶段不会执行顶层导入。
 
 ## 3. SDK 导入边界与 `ScriptTypeDecl`
 
@@ -83,9 +82,9 @@ class ExampleAdapterPlugin(ScriptAdapterPlugin):
 
 ### 校验器和写入边界
 
-校验器可以读取相关字段检查约束，失败时抛出 `ValueError`。禁止在校验器中给其他字段赋值或原地修改列表、字典。由调用方决定是拒绝编辑、提示错误还是执行明确的迁移。派生显示值使用 Virtual，历史数据修正使用迁移入口。
+`ConfigGroup` 与 `ConfigEntry` 仅允许单字段 `@field_validator`、`@model_validator(mode="before")` 输入归一或运行前业务检查，**禁止**声明 `@model_validator(mode="after")`（类定义期直接抛 `TypeError`，合规检查 `BASE-S15` 在导入前静态拦截）。普通 Pydantic 业务模型（API/Schema/外部协议）不在该禁令范围内。
 
-例如把执行区间从 8–12 点调整到 13–15 点，调用方在同一事务中显式提交两个字段。先修改结束时间，确保中间值也符合开始时间早于结束时间的约束。
+禁止在校验器中给其他字段赋值或原地修改列表、字典；派生显示值使用 `Virtual`，历史数据修正使用迁移入口，跨字段联动修改在显式事务中提交：
 
 ```python
 from auto_mas_core import config_manager
@@ -95,8 +94,6 @@ async with config_manager.transaction():
     config.schedule.start = 13
     await config.commit()
 ```
-
-插件合规检查 `BASE-S15` 会报告可静态识别的配置组模型校验器直接赋值。普通 Pydantic 业务模型不在该规则范围内。静态检查不能保证任意 Python 回调都无副作用。
 
 ### 模型声明与恢复
 

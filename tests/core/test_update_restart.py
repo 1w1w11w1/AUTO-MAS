@@ -101,7 +101,9 @@ async def test_exit_waits_for_accepted_session_operation_before_teardown(monkeyp
 
     task = asyncio.create_task(operation())
     await asyncio.wait_for(entered.wait(), 2)
-    request = asyncio.create_task(coordinator.request_exit(reason="restart"))
+    request = asyncio.create_task(
+        coordinator.request_close("restart", preserve_backend=False)
+    )
     try:
         await asyncio.wait_for(quitting.wait(), 2)
         assert not request.done()
@@ -129,7 +131,6 @@ async def test_exit_waits_for_accepted_session_operation_before_teardown(monkeyp
         ("normal", True),
         ("restart", True),
         ("restart", False),
-        ("update_restart", True),
         ("update_restart", False),
     ],
 )
@@ -148,7 +149,8 @@ async def test_exit_reasons_notices_and_first_reason_lock(
     ChangeGate.begin("owner", "wait")
     async with _local_client(app, desktop_control_headers) as client:
         if internal:
-            assert await coordinator.request_exit(reason=reason)
+            prepared = await coordinator.prepare_quit(reason, backend_initiated=True)
+            await coordinator.finish_prepared_exit(prepared)
         else:
             assert (
                 await client.post("/api/core/close", json={"reason": reason})
@@ -292,6 +294,66 @@ async def test_development_close_preserves_backend_and_lease(
         assert ChangeGate.active is replacement and config_manager._change_pending
         with pytest.raises(TaskAdmissionClosed):
             ChangeGate.check_accepting()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_tightening_guards_and_ws_close_auth(
+    monkeypatch, desktop_control_headers
+):
+    """覆盖 4 刀收口：无 request_exit、dev 留驻前过期清理与封口阻断、WS 禁重启/更新、只读排空无副作用。"""
+    from app.execution_session import sessions
+
+    coordinator, _, _, _, app = _setup_coordinator(monkeypatch, preserve_backend=True)
+    assert not hasattr(coordinator, "request_exit")
+
+    # 1. WS core.close 禁止非 normal 理由
+    for reason in ("restart", "update_restart"):
+        reply = await core.Commands.execute("core.close", {"reason": reason})
+        assert reply["code"] == 403
+
+    try:
+        # 2. dev 留驻关闭在检查 _prepared 前先清理已过期准备，且拒绝已提交/更新退出封口
+        await coordinator.prepare_quit("normal")
+        assert coordinator._handoff_deadline is not None
+        coordinator._handoff_deadline.cancel()
+        coordinator._handoff_deadline = SimpleNamespace(
+            when=lambda: 0.0, cancel=lambda: None
+        )
+        monkeypatch.setattr(core.TaskManager, "stop_task", AsyncMock())
+        monkeypatch.setattr(core.Power, "cancel_power_task", AsyncMock())
+        assert await coordinator.request_close("normal", preserve_backend=True)
+        await coordinator._exit_task
+        assert coordinator._prepared is None
+
+        change = ChangeGate.begin("owner", "wait")
+        ChangeGate.commit_lifecycle("owner", change.lease_id)
+        stop_mock = AsyncMock()
+        monkeypatch.setattr(core.TaskManager, "stop_task", stop_mock)
+        with pytest.raises(ChangeConflict) as err:
+            await coordinator.request_close("normal", preserve_backend=True)
+        assert err.value.reason == "lifecycle_committed"
+        stop_mock.assert_not_awaited()
+
+        # 3. update_restart 排空预检纯只读，不隐式触发 sessions.shutdown()
+        ChangeGate._active = None
+        ChangeGate.begin("owner-2", "wait")
+        shutdown_sessions = AsyncMock()
+        monkeypatch.setattr(type(sessions), "active", property(lambda _: True))
+        monkeypatch.setattr(sessions, "shutdown", shutdown_sessions)
+        async with _local_client(app, desktop_control_headers) as client:
+            denied = await client.post(
+                "/api/core/close", json={"reason": "update_restart"}
+            )
+            assert denied.status_code == 409
+            assert denied.json()["detail"]["reason"] == "change_not_drained"
+        assert ChangeGate._draining_sessions is None
+        shutdown_sessions.assert_not_awaited()
+    finally:
+        ChangeGate._active = None
+        ChangeGate._draining_sessions = None
+        ChangeGate._quitting = False
+        config_manager.set_change_pending(False)
+        core.MainTimer._timed_cursor = None
 
 
 @pytest.mark.parametrize(

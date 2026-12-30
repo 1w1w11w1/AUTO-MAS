@@ -132,6 +132,11 @@ class _ChangeGate:
     def is_drained(self) -> bool:
         return self._drained(close_sessions=True)
 
+    @property
+    def is_drained_readonly(self) -> bool:
+        """只读查询排空状态，不隐式触发执行会话关闭。"""
+        return self._drained(close_sessions=False)
+
     def _drained(self, *, close_sessions: bool) -> bool:
         from app.execution_session import sessions
 

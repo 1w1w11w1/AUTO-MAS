@@ -107,17 +107,13 @@ async def test_same_patch_enables_binding_and_missing_device_remains_unselected(
 
 
 @pytest.mark.asyncio
-async def test_parent_option_and_save_share_inheritance_validation(binding_host):
+async def test_parent_option_reports_disabled_reason_until_script_selects_game(
+    binding_host,
+):
     client, script, account, games = binding_host
     options = await binding_options(client, script, account)
     inherited = next(item for item in options["data"] if item["value"] == "@parent")
     assert "托管未选择游戏" in inherited["disabledReason"]
-    body = {"scriptId": str(script.uid), "userId": str(account.uid)}
-    rejected = await client.post(
-        "/api/scripts/user/update",
-        json={**body, "data": {"game": {"game_id": "@parent"}}},
-    )
-    assert rejected.json()["code"] != 200
     script.game.game_id = games[0].uid
     await script.commit()
     inherited = next(
@@ -126,6 +122,7 @@ async def test_parent_option_and_save_share_inheritance_validation(binding_host)
         if item["value"] == "@parent"
     )
     assert inherited["disabledReason"] is None
+    body = {"scriptId": str(script.uid), "userId": str(account.uid)}
     saved = await client.post(
         "/api/scripts/user/update",
         json={**body, "data": {"game": {"game_id": "@parent"}}},
@@ -135,20 +132,13 @@ async def test_parent_option_and_save_share_inheritance_validation(binding_host)
 
 
 @pytest.mark.asyncio
-async def test_save_rejects_missing_game_and_foreign_device(binding_host):
-    client, script, _, games = binding_host
-    for binding in (
-        {"game_id": str(uuid4())},
-        {
-            "game_id": str(games[0].uid),
-            "device_id": str(next(iter(games[1].devices.keys()))),
-        },
-    ):
-        response = await client.post(
-            "/api/scripts/update",
-            json={"scriptId": str(script.uid), "data": {"game": binding}},
-        )
-        assert response.json()["code"] != 200
+async def test_save_rejects_missing_game_target(binding_host):
+    client, script, _, _ = binding_host
+    response = await client.post(
+        "/api/scripts/update",
+        json={"scriptId": str(script.uid), "data": {"game": {"game_id": str(uuid4())}}},
+    )
+    assert response.json()["code"] != 200
     assert script.game.game_id == "-"
     assert script.game.device_id == "-"
 

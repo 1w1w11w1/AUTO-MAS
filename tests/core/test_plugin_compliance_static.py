@@ -1879,3 +1879,45 @@ def test_target_platform_validates_tags_and_conditional_markers(
     )
     assert rep_glibc_231.blocked is True
     assert any(f.category == "WHEEL_TAG_INCOMPATIBLE" for f in rep_glibc_231.findings)
+
+
+def test_base_s15_blocks_after_model_validator_on_config_models_only(tmp_path):
+    """BASE-S15 静态拦截配置模型的 @model_validator(mode='after')，放行 mode='before' 和普通 BaseModel。"""
+    plugin = _write_plugin(
+        tmp_path,
+        pkg_name="validator_probe",
+        plugin_id="validator_probe",
+        init_code=(
+            "from pydantic import BaseModel, Field, model_validator\n"
+            "from auto_mas_core import BasePlugin, ConfigEntry, ConfigGroup, PLUGIN_API_VERSION\n\n"
+            "class PlainModel(BaseModel):\n"
+            "    x: int = 0\n"
+            "    @model_validator(mode='after')\n"
+            "    def ok_plain(self):\n"
+            "        return self\n\n"
+            "class GoodGroup(ConfigGroup):\n"
+            "    x: int = 0\n"
+            "    @model_validator(mode='before')\n"
+            "    @classmethod\n"
+            "    def ok_before(cls, v):\n"
+            "        return v\n\n"
+            "class BadGroup(ConfigGroup):\n"
+            "    x: int = 0\n"
+            "    @model_validator(mode='after')\n"
+            "    def bad_group(self):\n"
+            "        return self\n\n"
+            "class BadEntry(ConfigEntry):\n"
+            "    info: GoodGroup = Field(default_factory=GoodGroup)\n"
+            "    @model_validator(mode='after')\n"
+            "    def bad_entry(self):\n"
+            "        return self\n\n"
+            "class ProbePlugin(BasePlugin):\n"
+            "    pass\n\n"
+            "PLUGIN = ProbePlugin\n"
+        ),
+    )
+    report = run_compliance_check([plugin], enforcement="enforce-strict")
+    assert report.blocked and report.rule_coverage["BASE-S15"] == "FAIL"
+    s15 = [f for f in report.findings if f.rule == "BASE-S15"]
+    assert {f.symbol for f in s15} == {"bad_group", "bad_entry"}
+    assert all(f.severity == "BLOCKER" for f in s15)

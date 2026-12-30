@@ -138,7 +138,7 @@ class _ShutdownCoordinator:
         if reason == "update_restart":
             if ChangeGate.active is None:
                 raise ChangeConflict("change_not_sealed", "尚未封口环境变更")
-            if not ChangeGate.is_drained:
+            if not ChangeGate.is_drained_readonly:
                 raise ChangeConflict("change_not_drained", "环境变更尚未排空")
 
         ChangeGate.begin_quit()
@@ -382,16 +382,6 @@ class _ShutdownCoordinator:
         )
         return self._commit_prepared(prepared, notify_frontend=notify_frontend)
 
-    async def request_exit(
-        self, *, restart: bool = False, reason: ExitReason | None = None
-    ) -> bool:
-        """独立后端先验证分身收尾，再通知前端并退出。"""
-        if self.owner_handoff:
-            raise ChangeConflict("quit_not_prepared", "退出需要先交还桌面监督器")
-        return await self._standalone_exit(
-            reason or ("restart" if restart else "normal"), notify_frontend=True
-        )
-
     async def request_close(
         self,
         reason: ExitReason,
@@ -416,8 +406,21 @@ class _ShutdownCoordinator:
             # 旧版 Runtime 的正常关闭没有请求体，使用已核验的退出原因。
             return self._commit_prepared(prepared, notify_frontend=False)
         if preserve_backend and reason != "update_restart":
+            self._expire_prepared()
             if self._prepare_task is not None or self._prepared is not None:
                 raise ChangeConflict("quit_conflict", "后端正在准备退出")
+            active = ChangeGate.active
+            if active is not None and (
+                active.update_exit_prepared or active.lifecycle_committed
+            ):
+                raise ChangeConflict(
+                    "lifecycle_committed"
+                    if active.lifecycle_committed
+                    else "exit_pending",
+                    "插件已开始拆卸，不能撤销封口"
+                    if active.lifecycle_committed
+                    else "后端已进入更新退出流程",
+                )
             return self._schedule_exit(None, notify_frontend=False)
         return await self._standalone_exit(reason, notify_frontend=False)
 
