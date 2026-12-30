@@ -20,7 +20,7 @@
 
 """业务就绪前必须可用的插件：core 与存量配置引用的专项、游戏和工具插件（含版本下限）。
 
-缺任何一个都按「插件加载」阶段结算启动失败，并给出有上限的缺包清单；受管启动只校验，
+普通配置引用只影响相应功能；核心和待验证批次仍严格验收。受管启动只校验，
 补包交给 Runtime 的插件批次，不在业务进程内安装。在线批次新装、尚未写进配置的插件
 不在此列：导入失败由插件中心显示 fault_load。
 """
@@ -139,16 +139,6 @@ def _selected_plugins(config_path: Path) -> list[RequiredPlugin]:
         )
         for item in selected
     ]
-
-
-def managed_plugin_environment() -> bool:
-    """受管操作或受管 venv：插件集合由 Runtime 批次决定，业务进程不得自行装包。"""
-    from app.plugin.uv.environment import (
-        active_plugin_discovery_mode,
-        in_managed_operation,
-    )
-
-    return in_managed_operation() or active_plugin_discovery_mode() == "managed_venv"
 
 
 def collect_required_plugins(config_path: Path) -> list[RequiredPlugin]:
@@ -443,17 +433,25 @@ async def enable_discovered_required_plugins(config_path: Path) -> None:
             Plugin._remember_startup_error(record, error)
 
 
-def ensure_required_plugins(config_path: Path) -> None:
-    """配置激活前确认必需插件均已加载并启用，否则按插件加载阶段失败。"""
+def ensure_required_plugins(config_path: Path) -> list[MissingPlugin]:
+    """配置引用保留诊断，只有核心或明确交接的候选失败才中止本轮启动。"""
     from app.core import Config, Plugin
 
     if not Plugin.initialized:
         # 调用方注入的运行时准备没有初始化插件管理器（初始化失败会先抛出），无从核对。
-        return
+        return []
+    selected = _selected_plugins(config_path)
+    required = collect_required_plugins(config_path)
     missing = evaluate_required_plugins(
-        [*collect_required_plugins(config_path), *_selected_plugins(config_path)],
+        [*selected, *required],
         Config.plugin_registry.values(),
         load_errors=Plugin.startup_errors,
     )
-    if missing:
-        raise missing_plugins_error(missing)
+    strict = {CORE_PLUGIN_NAME, *(item.plugin_name for item in selected)}
+    for item in missing:
+        if item.plugin_name not in strict:
+            logger.warning(f"插件 {item.plugin_name} 不可用，保留配置：{item.reason}")
+    blocked = [item for item in missing if item.plugin_name in strict]
+    if blocked:
+        raise missing_plugins_error(blocked)
+    return missing

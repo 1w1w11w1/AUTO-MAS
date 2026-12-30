@@ -309,7 +309,7 @@ def test_baah_backup_only_for_legacy_or_missing_records(tmp_path, legacy_account
 
 
 def test_okww_offline_upgrade_keeps_original_files_and_backup(tmp_path):
-    """升级所需插件安装失败时中止启动，同时保留 Okww 原计划和同一版本的升级备份。"""
+    """升级所需插件激活失败时中止启动，同时保留 Okww 原计划和同一版本的升级备份。"""
     source_root = Path(__file__).resolve().parents[2]
     result = subprocess.run(
         [
@@ -365,15 +365,15 @@ queues_before = queue_path.read_bytes()
 with sqlite3.connect(Config.database_path) as db:
     db.execute("CREATE TABLE version(v text)")
     db.execute("INSERT INTO version VALUES (?)", (version,))
-with patch("app.core.config.upgrade.install_adapter_plugin", side_effect=PluginPrecheckError("包源不可用")):
+with patch("app.core.config.upgrade.activate_adapter_plugin", side_effect=PluginPrecheckError("插件加载失败")):
     try:
         asyncio.run(Config.check_data())
     except BusinessStartupError as error:
-        # 补装失败并入缺包清单，原异常留在原因链里。
+        # 激活失败并入缺包清单，原异常留在原因链里。
         assert isinstance(error.__cause__, PluginPrecheckError), repr(error.__cause__)
-        assert str(error.__cause__) == "包源不可用"
+        assert str(error.__cause__) == "插件加载失败"
         assert [(item.plugin_name, item.reason) for item in error.missing] == [
-            ("okww_adapter", "not_installed")
+            ("okww_adapter", "load_failed")
         ], error.missing
     else:
         raise AssertionError("插件安装失败未中止启动")
@@ -439,16 +439,10 @@ def test_plugin_upgrade_preserves_documents_and_backup(tmp_path, legacy):
 
 
 @pytest.mark.parametrize(
-    ("kind", "expected", "quiet"),
-    [
-        ("unknown_type", "GhostConfig", True),
-        ("game_plugin", "installation unavailable", False),
-    ],
+    "kind", ["unknown_type", "invalid_record", "legacy_invalid", "game_plugin"]
 )
-def test_cold_start_rejects_unavailable_plugins_and_unknown_types(
-    tmp_path, kind, expected, quiet
-):
-    """未知配置类型或其他必需插件不可用时中止启动。"""
+def test_cold_start_preserves_unknown_records_and_guards_migrations(tmp_path, kind):
+    """未知类型原样保留；旧版迁移需要的安装失败仍保护升级检查点。"""
     source_root = Path(__file__).resolve().parents[2]
     code = r"""
 import asyncio
@@ -458,7 +452,6 @@ from unittest.mock import AsyncMock, patch
 
 from app.core import Config, Plugin
 from app.core.business_readiness import BusinessStartupError
-from app.plugin import uv
 from app.plugin.runtime import discover
 from app.utils import io
 
@@ -477,6 +470,9 @@ scripts = {"order": [], "data": {}}
 if kind == "unknown_type":
     scripts["order"].append({"uid": ghost, "type": "GhostConfig"})
     scripts["data"][ghost] = {"Info": {"Name": "没人认领的托管"}}
+if kind in {"invalid_record","legacy_invalid"}:
+    scripts["order"].append({"uid": ghost, "type": "GeneralConfig"})
+    scripts["data"][ghost] = {"Info": {"Name": ["secret_value"]}}
 io.write_file(Config.config_path / "scripts.yaml", scripts)
 if kind == "game_plugin":
     io.write_file(Config.config_path / "games.yaml", {
@@ -485,7 +481,7 @@ if kind == "game_plugin":
     })
 with sqlite3.connect(Config.database_path) as db:
     db.execute("CREATE TABLE version(v text)")
-    db.execute("INSERT INTO version VALUES (?)", ("v2.1",))
+    db.execute("INSERT INTO version VALUES (?)", ("v2.5" if kind == "invalid_record" else "v2.1",))
 
 installed = []
 
@@ -497,31 +493,35 @@ async def prepare():
     await Plugin.initialize()
 
 async def run():
-    with (
-        patch.object(uv, "install", install),
-        patch.object(uv, "prepare_environment", AsyncMock()),
-    ):
+    with patch.object(Plugin, "install", install, create=True):
         try:
             await Config.check_data(prepare_plugins=prepare)
         except BusinessStartupError as error:
             # 补装失败并入缺包清单，原异常留在原因链里。
             assert kind == "game_plugin", error
-            assert str(error.__cause__) == "installation unavailable"
-        except Exception as error:
-            assert kind == "unknown_type", error
-            assert __EXPECTED__ in str(error), str(error)
+            assert error.missing and error.__cause__ is None
+        except RuntimeError as error:
+            assert kind == "legacy_invalid", error
+            assert "旧版配置迁移未完成" in str(error) and ghost in str(error)
+            assert "secret_value" not in str(error)
+            assert io.read_dict_file(Config.config_path / "scripts.yaml") == scripts
         else:
-            raise AssertionError("没装上的插件被放行了")
+            assert kind in {"unknown_type", "invalid_record"}
+            notices = str(Config.startup_notices)
+            assert ghost in notices and "secret_value" not in notices, notices
+            if kind == "invalid_record":
+                assert "配置加载失败" in notices, notices
+            assert installed == [], installed
+            assert Config.ScriptConfig.get(ghost) is None
+            assert io.read_dict_file(Config.config_path / "scripts.yaml") == scripts
         finally:
-            with sqlite3.connect(Config.database_path) as db:
-                # 拒绝推进时停在升级前版本，下次启动重跑这一段。
-                assert db.execute("SELECT v FROM version").fetchone()[0] == "v2.1"
-            if __QUIET__:
-                assert installed == [], installed
+            if kind in {"game_plugin", "legacy_invalid"}:
+                with sqlite3.connect(Config.database_path) as db:
+                    assert db.execute("SELECT v FROM version").fetchone()[0] == "v2.1"
             await Plugin.shutdown()
 
 asyncio.run(run())
-""".replace("__EXPECTED__", repr(expected)).replace("__QUIET__", repr(quiet))
+"""
     result = subprocess.run(
         [sys.executable, "-c", code, kind],
         cwd=tmp_path,
@@ -551,7 +551,6 @@ from app.config import config_manager
 from app.config.errors import ConfigAggregateError
 from app.core import Config, Plugin
 from app.core.business_readiness import BusinessStartupError
-from app.plugin import uv
 from app.plugin.runtime import discover
 from app.models.config import GeneralConfig
 from app.task.general.registration import build_config_handler
@@ -613,21 +612,18 @@ async def install(spec, **kwargs):
 
 async def run():
     try:
-        with (
-            patch.object(uv, "install", install),
-            patch.object(uv, "prepare_environment", AsyncMock()),
-        ):
+        with patch.object(Plugin, "install", install, create=True):
             try:
                 await Config.check_data(prepare_plugins=Plugin.initialize)
             except BusinessStartupError as error:
                 # 补装失败并入缺包清单，原异常留在原因链里。
                 assert version != "v2.3", error
-                assert str(error.__cause__) == "installation unavailable"
+                assert error.missing and error.__cause__ is None
             except ConfigAggregateError:
                 assert version == "v2.3"
             else:
                 raise AssertionError("缺少配置依赖却完成了启动")
-        assert attempted == ([] if version == "v2.3" else ["auto-mas-maaend-adapter"])
+        assert attempted == []
         assert not Config.managed_configs_loaded()
     finally:
         await Plugin.shutdown()

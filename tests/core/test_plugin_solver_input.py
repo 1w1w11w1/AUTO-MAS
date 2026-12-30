@@ -385,6 +385,10 @@ async def test_online_and_offline_produce_equivalent_solver_input(
         "locale": "zh-CN",
     }
 
+    import site
+
+    sites = site.getsitepackages()
+    monkeypatch.setattr(site, "getsitepackages", lambda: [str(plugins_site), *sites])
     # 1) 离线只读 CLI（独立子进程，业务后端未启动）
     req_file = tmp_path / "req.json"
     req_file.write_text(json.dumps(request_payload), encoding="utf-8")
@@ -393,6 +397,8 @@ async def test_online_and_offline_produce_equivalent_solver_input(
             sys.executable,
             "-m",
             "app.plugin.solver_input",
+            "--plugins-site",
+            str(plugins_site),
             "--data-root",
             str(data_root),
             "--repo-root",
@@ -952,6 +958,7 @@ def test_uninstall_reference_conflicts_and_reselection_preserves_constraints(
             confirmedUninstalls=["plugin_base", "hsr_adapter"],
         ),
         data_root=data_root,
+        plugins_site_dir=plugins_site,
         repo_root=ROOT,
     )
     assert blocked["readyToSolve"] is False
@@ -1002,6 +1009,7 @@ def test_uninstall_reference_conflicts_and_reselection_preserves_constraints(
             ],
         ),
         data_root=data_root,
+        plugins_site_dir=plugins_site,
         repo_root=ROOT,
     )
     assert reselected["readyToSolve"] is True
@@ -1271,7 +1279,11 @@ async def test_t15_online_batch_checks_current_market_and_config(tmp_path, monke
                 "version": "1.0",
                 "state": "disabled",
                 "source": "installed",
-                "config_types": {"tool": "FixtureTool"},
+                "config_types": {
+                    "tool": "FixtureTool",
+                    "script": "FixtureScript",
+                    "plan": "FixturePlan",
+                },
             }
         },
     )
@@ -1293,6 +1305,8 @@ async def test_t15_online_batch_checks_current_market_and_config(tmp_path, monke
     monkeypatch.setattr(Config, "config_path", root / "config")
     monkeypatch.setattr(Config, "plugins_path", root / "plugins")
     monkeypatch.setattr(Config, "ToolConfig", {1: type("FixtureTool", (), {})()})
+    monkeypatch.setattr(Config, "ScriptConfig", {1: type("FixtureScript", (), {})()})
+    monkeypatch.setattr(Config, "PlanConfig", {1: type("FixturePlan", (), {})()})
     op_id = "01K9T1S000B2C3D4E5F6G7H8J9"
     change = {
         "catalogUid": str(uid),
@@ -1405,7 +1419,7 @@ async def test_t15_online_batch_checks_current_market_and_config(tmp_path, monke
         in_use = await client.post(
             path, json={**payload, "confirmedUninstalls": ["fixture_tool"]}
         )
-        # 预览不删工具配置，旧实例执行前再核对清理清单和授权。
+        # 托管、计划和工具引用只用于提示影响范围，不影响已授权的卸载。
         assert in_use.status_code == 200
         assert any(
             item["pluginName"] == "fixture_tool" and item["action"] == "uninstall"
@@ -1586,6 +1600,7 @@ def test_local_build_keeps_public_floor_and_exact_exclusion(tmp_path):
             excludedVersions={"auto-mas-local-build": ["1.2+build.3"]},
         ),
         data_root=tmp_path,
+        plugins_site_dir=tmp_path / "plugins/pypi/site-packages",
     )
     assert result["plugins"][0]["installedVersion"] == "1.2+build.3"
     assert result["solverInput"]["requirements"] == ["auto-mas-local-build>=1.2"]
@@ -1616,6 +1631,7 @@ def test_repair_blocks_uninstall_when_provider_declaration_requires_execution(
         build_offline_solver_input(
             SolverInputRequest(confirmedUninstalls=["maa_adapter"]),
             data_root=data_root,
+            plugins_site_dir=site,
             repo_root=ROOT,
         )
     assert error.value.code == "SERVICE_METADATA_INCOMPLETE"
@@ -1761,36 +1777,28 @@ async def test_solver_reads_plugins_from_the_active_layout(
     consumer = next(
         plugin for plugin in result["plugins"] if plugin["pluginName"] == "consumer"
     )
-    if managed_layout:
-        assert result["readyToSolve"] is False
-        assert "consumer>=4" in requirements
-        assert "consumer>=2" not in requirements
-        assert "legacy-only>=7" not in requirements
-        assert consumer["installedVersion"] == "4"
-        assert consumer["requiresDist"] == ["shared-lib"]
-        assert {
-            entry["pluginName"]: entry["dependents"][0]["relation"]
-            for entry in result["uninstallConflicts"]
-        } == {
-            "disk_only": "package_dependency",
-            "service_provider": "service_dependency",
-        }
-        # 保留离线调用显式选择旧插件安装目录的能力。
-        override = build_offline_solver_input(
-            SolverInputRequest.model_validate(body),
-            data_root=tmp_path,
-            repo_root=ROOT,
-            plugins_site_dir=legacy,
-        )
-        assert "consumer>=2" in override["solverInput"]["requirements"]
-        assert "legacy-only>=7" in override["solverInput"]["requirements"]
-    else:
-        assert result["readyToSolve"] is True
-        assert "consumer>=2" in requirements
-        assert "consumer>=4" not in requirements
-        assert "legacy-only>=7" in requirements
-        assert consumer["installedVersion"] == "2"
-        assert consumer["requiresDist"] == ["legacy-only"]
+    assert result["readyToSolve"] is False
+    assert "consumer>=4" in requirements
+    assert "consumer>=2" not in requirements
+    assert "legacy-only>=7" not in requirements
+    assert consumer["installedVersion"] == "4"
+    assert consumer["requiresDist"] == ["shared-lib"]
+    assert {
+        entry["pluginName"]: entry["dependents"][0]["relation"]
+        for entry in result["uninstallConflicts"]
+    } == {
+        "disk_only": "package_dependency",
+        "service_provider": "service_dependency",
+    }
+    # 保留离线调用显式选择旧插件安装目录的能力。
+    override = build_offline_solver_input(
+        SolverInputRequest.model_validate(body),
+        data_root=tmp_path,
+        repo_root=ROOT,
+        plugins_site_dir=legacy,
+    )
+    assert "consumer>=2" in override["solverInput"]["requirements"]
+    assert "legacy-only>=7" in override["solverInput"]["requirements"]
 
 
 @pytest.mark.parametrize("carrier", ["commit", "staged", "both"])

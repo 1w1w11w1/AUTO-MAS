@@ -17,11 +17,9 @@ from app.models.config import (
     PluginRegistryCollection,
 )
 from app.plugin.base import BasePlugin, ScriptAdapterPlugin
-from app.plugin.base.game import GameAdapterPlugin
 from app.plugin.calls import CallGate
 from app.plugin.errors import (
     PluginBusyError,
-    PluginError,
     PluginOperationError,
     PluginPrecheckError,
 )
@@ -90,9 +88,8 @@ async def test_bootstrap_core_with_separate_source_and_user_directories(
         if managed:
             assert core.info.source == "local"
             assert not legacy.exists()
-            with pytest.raises(PluginError, match="插件批次"):
-                await manager.uninstall(core)
-            assert core.info.state == PluginState.ENABLED
+            assert not hasattr(manager, "install")
+            assert not hasattr(manager, "uninstall")
         await manager.shutdown()
         assert core.info.enabled
     finally:
@@ -139,7 +136,11 @@ async def test_declared_adapter_minimum_blocks_load_and_enable_without_configs(
     with pytest.raises(PluginPrecheckError) as load_error:
         await manager.load(record)
     assert load_error.value.payload["minimum"] == minimum
+    assert record.info.state == PluginState.FAULT_LOAD
 
+    # 独立验证启用入口的版本检查，加载失败态本身已禁止启用。
+    record.info.state = PluginState.DISABLED
+    await record.commit()
     record._plugin_cls = ScriptAdapterPlugin
     with pytest.raises(PluginPrecheckError) as enable_error:
         await manager.enable(record)
@@ -224,14 +225,10 @@ async def test_self_drain_does_not_exclude_independent_child_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["enable", "uninstall"])
 async def test_config_save_failure_keeps_owned_root_registered(
-    isolated_app_paths, monkeypatch, action
+    isolated_app_paths, monkeypatch
 ):
-    """禁用写盘失败后再次启用保留设置，卸载则解除持久化所有权，防止配置复活。"""
-    from types import SimpleNamespace
-
-    from app.plugin.uv import ops
+    """禁用写盘失败后再次启用保留设置。"""
     from app.utils.common import io
 
     class Settings(PluginConfig):
@@ -266,35 +263,21 @@ async def test_config_save_failure_keeps_owned_root_registered(
     root = record._config
     assert isinstance(root, Settings)
     path = isolated_app_paths.config_path / "plugins/example.yaml"
-    write = io.write_file
+    write = io.atomic_write
 
     def fail(*args, **kwargs):
         """模拟磁盘空间不足导致配置写入失败。"""
         raise OSError("disk full")
 
-    monkeypatch.setattr(io, "write_file", fail)
+    monkeypatch.setattr(io, "atomic_write", fail)
     root.data.value = "user unsaved setting"
     await root.commit()
     with pytest.raises(PluginOperationError, match="disk full"):
         await manager.disable(record)
     assert record._config is root
     assert config_manager.get_file(root) == path
-    monkeypatch.setattr(io, "write_file", write)
+    monkeypatch.setattr(io, "atomic_write", write)
     try:
-        if action == "uninstall":
-
-            async def execute(*args, **kwargs):
-                """仅隔离 uv 子进程；保留卸载、持久化根释放和删除配置的真实路径。"""
-                return SimpleNamespace(returncode=0, stderr="", stdout="")
-
-            monkeypatch.setattr(ops, "ensure", lambda: "uv")
-            monkeypatch.setattr(ops.ProcessRunner, "run_process", execute)
-            await manager.uninstall(record)
-            await config_manager.flush()
-            assert uid not in registry
-            assert config_manager.get_file(root) is None
-            assert not path.exists()
-            return
         await manager.enable(record)
         assert isinstance(record._config, Settings)
         assert record._config.data.value == "user unsaved setting"
@@ -353,129 +336,10 @@ async def test_i18n_sources_keep_disabled_resources_and_remove_full_namespace(tm
 
 
 @pytest.mark.asyncio
-async def test_game_reload_preserves_device_identity_and_rebinds_signals(monkeypatch):
-    """验证游戏插件重载保留配置及设备身份，同时重新绑定生命周期信号。"""
-
-    from app.config import DualKeyCollection, collection
-    from app.core import Config
-    from app.core.game_manager import GameManager
-    from app.core.plugin import Plugin
-    from app.core.plugin.extensions import GameAdapterRuntime
-    from app.models.config import GameDeviceEntry, GameEntry, ScriptEntry
-    from app.plugin.base.game import GameControl, GameTypeDecl
-    from app.plugin.types import LifecycleContext
-
-    class Device(GameDeviceEntry):
-        pass
-
-    class Game(GameEntry):
-        devices: DualKeyCollection[Device] = collection(  # pyright: ignore[reportIncompatibleVariableOverride]
-            Device, collection_type=DualKeyCollection
-        )
-
-    class Control(GameControl):
-        async def refresh(self):
-            """记录控制器已执行刷新，供验证重载后控制器接线。"""
-            self.refreshed = True
-
-        async def open(self, *args, **kwargs):
-            """提供测试控制器的空启动实现，本用例只验证注册与重载。"""
-            pass
-
-        async def close(self, *args, **kwargs):
-            """提供测试控制器的空关闭实现，避免引入真实设备操作。"""
-            pass
-
-        async def show(self, *args, **kwargs):
-            """提供测试控制器的空显示实现，满足游戏控制协议。"""
-            pass
-
-        async def hide(self, *args, **kwargs):
-            """提供测试控制器的空隐藏实现，满足游戏控制协议。"""
-            pass
-
-        async def minimize(self, *args, **kwargs):
-            """提供测试控制器的空最小化实现，满足窗口控制协议。"""
-            pass
-
-        async def maximize(self, *args, **kwargs):
-            """提供测试控制器的空最大化实现，满足窗口控制协议。"""
-            pass
-
-    games = ConfigCollection[GameEntry].build([Game])
-    await games.activate()
-    uid = games.add(Game, payload={"info": {"name": "retained"}})
-    await games.commit()
-    old = games[uid]
-    device_uid = old.devices.add(Device)
-    await old.devices.commit()
-    old_control = GameManager.create_control(config=old, control_class=Control)
-    new_device = type("Device", (GameDeviceEntry,), {})
-    new_game = type(
-        "Game",
-        (GameEntry,),
-        {
-            "__annotations__": {"devices": DualKeyCollection[new_device]},
-            "devices": collection(new_device, collection_type=DualKeyCollection),
-        },
-    )
-    record = PluginRecord.build(
-        info={"plugin_name": "example", "lifecycle_context": LifecycleContext.RELOAD}
-    )
-    await record.activate()
-
-    async def search():
-        """返回空发现列表，使重载测试不访问真实设备。"""
-        return []
-
-    class Adapter(GameAdapterPlugin):
-        game_type_key = "example"
-        decl = GameTypeDecl(new_game, new_device, Control, search)
-
-    plugin = Adapter(record=record)
-    monkeypatch.setattr(Config, "GameConfig", games)
-    monkeypatch.setitem(
-        Plugin.game_types, record.uid, GameTypeDecl(Game, Device, Control, search)
-    )
-    received = []
-
-    async def removed(sender, event):
-        """记录配置移除信号的设备标识，供检查重载后的信号绑定次数。"""
-        received.append(event.uid)
-
-    empty_scripts = ConfigCollection[ScriptEntry].build([ScriptEntry])
-    await empty_scripts.activate()
-    monkeypatch.setitem(config_manager._collections, "ScriptConfig", empty_scripts)
-    type(old.devices).connect(removed, kind="remove")
-    try:
-        await GameAdapterRuntime(plugin).system_enable()
-        current = games[uid]
-        assert isinstance(current, new_game) and current is not old
-        assert current.info.name == "retained"
-        assert list(current.devices.keys()) == [device_uid]
-        assert isinstance(current.devices[device_uid], new_device)
-        assert current._game_control is not old_control
-        assert isinstance(current._game_control, Control)
-        assert current._game_control.refreshed
-        current.devices.remove(device_uid)
-        await current.devices.commit()
-        assert received == [device_uid]
-    finally:
-        type(old.devices).disconnect(removed, kind="remove")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source_state", ["missing", "broken", "loaded"])
-async def test_uninstall_retains_failed_package_for_retry(
-    isolated_app_paths, monkeypatch, source_state
-):
-    """缺包仅允许手动补装。已有包卸载失败时保留配置和登记供重试。"""
-    from types import SimpleNamespace
-
+async def test_runtime_removal_preserves_settings(isolated_app_paths, monkeypatch):
     from app.core import plugin
-    from app.plugin.errors import PluginError, PluginPrecheckError
+    from app.plugin.errors import PluginPrecheckError
     from app.plugin.types import PluginCodeDrift
-    from app.plugin.uv import ops
 
     config = isolated_app_paths
     registry = PluginRegistryCollection.build([PluginRecord])
@@ -500,56 +364,38 @@ async def test_uninstall_retains_failed_package_for_retry(
     settings = config.config_path / "plugins" / "uninstall_example.yaml"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text("saved: value\n", encoding="utf-8")
-    if source_state == "missing":
-        record.info.code_drift = PluginCodeDrift.PACKAGE_REMOVED
-        await record.commit()
-    else:
-        source = config.plugins_path / "uninstall_example"
-        source.mkdir(parents=True)
-        (source / "__init__.py").write_text(
-            "\x00"
-            if source_state == "broken"
-            else ("from app.plugin.base import BasePlugin\nPLUGIN = BasePlugin\n"),
-            encoding="utf-8",
+    assert uid in registry
+    items = [{"action": "unload", "name": record.info.plugin_name, "uid": str(uid)}]
+    with pytest.raises(PluginPrecheckError, match="不一致"):
+        await manager._finish_removals(items)
+    record.info.code_drift = PluginCodeDrift.PACKAGE_REMOVED
+    await record.commit()
+    second = registry.add(
+        PluginRecord,
+        payload={
+            "info": {
+                "plugin_name": "other",
+                "package_name": "other",
+                "import_name": "other",
+                "source": "installed",
+            }
+        },
+    )
+    await registry.commit()
+    with pytest.raises(PluginPrecheckError, match="不一致"):
+        await manager._finish_removals(
+            [*items, {"action": "unload", "name": "other", "uid": str(uid)}]
         )
-        record._project_dir = config.plugins_path
-        if source_state == "broken":
-            with pytest.raises(PluginPrecheckError):
-                await manager.load(record)
-        else:
-            await manager.load(record)
-
-    attempts = []
-
-    async def execute(*args, **kwargs):
-        """仅替换包管理进程边界，先模拟文件占用失败，再允许同一发行包卸载成功。"""
-        attempts.append(args)
-        return SimpleNamespace(
-            returncode=1 if len(attempts) == 1 else 0,
-            stderr="file in use" if len(attempts) == 1 else "",
-            stdout="",
-        )
-
-    monkeypatch.setattr(ops, "ensure", lambda: "uv")
-    monkeypatch.setattr(ops.ProcessRunner, "run_process", execute)
-    if source_state == "missing":
-        for action in (manager.enable, manager.reload, manager.unload):
-            with pytest.raises(PluginError, match="手动补装"):
-                await action(record)
-        with pytest.raises(PluginError, match="手动补装"):
-            await record.on_uninstall()
-        assert not attempts
-        assert registry[uid] is record
-        assert settings.read_text(encoding="utf-8") == "saved: value\n"
-        return
-    with pytest.raises(PluginError, match="uv"):
-        await record.on_uninstall()
-    assert registry[uid] is record
-    assert record.info.state == PluginState.FAULT_LOAD
-    assert record.info.last_error
-    assert settings.read_text(encoding="utf-8") == "saved: value\n"
-    await record.on_uninstall()
+    assert uid in registry and second in registry
+    await manager._finish_removals(items)
+    await manager._finish_removals(items)
     assert uid not in registry
-    assert not settings.exists()
-    assert len(attempts) == 2
-    assert all("uninstall-example" in args for args in attempts)
+    assert settings.read_text(encoding="utf-8") == "saved: value\n"
+
+
+@pytest.mark.asyncio
+async def test_direct_install_commands_cannot_change_running_environment():
+    with pytest.raises(ValueError, match="Runtime"):
+        await PluginMeta.on_install(None)
+    with pytest.raises(ValueError, match="Runtime"):
+        await PluginRecord.on_uninstall(None)

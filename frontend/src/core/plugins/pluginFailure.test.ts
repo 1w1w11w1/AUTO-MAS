@@ -50,7 +50,6 @@ it('具体错误优先于阶段名，恢复期间不承诺尚未应用', () => {
     'backupTimeout'
   )
   expect(failureKind({ ...backup, code: 'BACKEND_EXIT_UNCONFIRMED' })).toBe('backendExit')
-  expect(failureKind({ ...report, code: 'UNINSTALL_CONFIG_IN_USE' })).toBe('used')
   expect(failureKind({ ...report, recovery: 'repair_required' })).toBe('repair')
   expect(isPreviewFailure(report)).toBe(true)
   expect(isPreviewFailure({ ...report, retryOnly: true })).toBe(false)

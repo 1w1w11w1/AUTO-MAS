@@ -81,7 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--plugins-site",
         type=Path,
-        help="已安装插件的 site-packages（默认 <data-root>/plugins/pypi/site-packages）",
+        help="额外读取的发行元数据目录，默认仅检查目标解释器环境",
     )
     parser.add_argument(
         "--host-site",

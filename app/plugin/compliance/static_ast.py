@@ -820,7 +820,44 @@ class BoundaryVisitor(ast.NodeVisitor):
                         "支持 __init__(self, config=None) 或兼容 config=entry 关键字参数",
                     )
 
+    def _audit_group_validator(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> None:
+        """仅检查 SDK 配置组的实例校验器，不限制插件独立的 Pydantic 模型。"""
+        if not any(
+            self.resolve(d) == "pydantic.model_validator" for d in node.decorator_list
+        ):
+            return
+        args = node.args.posonlyargs + node.args.args
+        if not args or args[0].arg == "cls":
+            return
+        receiver = args[0].arg
+        for item in ast.walk(node):
+            if isinstance(item, ast.Attribute) and isinstance(
+                item.ctx, (ast.Store, ast.Del)
+            ):
+                target = item.value
+            elif (
+                isinstance(item, ast.Call)
+                and item.args
+                and self.resolve(item.func)
+                in {"setattr", "builtins.setattr", "object.__setattr__", "delattr"}
+            ):
+                target = item.args[0]
+            else:
+                continue
+            if isinstance(target, ast.Name) and target.id == receiver:
+                self.issue(
+                    item,
+                    "BASE-S15",
+                    "CONFIG_VALIDATOR_WRITE",
+                    "配置组校验器直接修改实例，可能绕过事务和字段权限",
+                    "校验失败请抛出 ValueError。联动写入使用显式事务，旧数据修正放入迁移流程",
+                )
+
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if "ConfigGroup" in self.bases:
+            self._audit_group_validator(node)
         for expr in [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]:
             if expr is not None:
                 self.visit(expr)
@@ -1279,7 +1316,7 @@ class BoundaryVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-AST_RULES = {f"BASE-S{i:02}" for i in range(5, 14)}
+AST_RULES = {f"BASE-S{i:02}" for i in range(5, 14)} | {"BASE-S15"}
 GAME_RULES = {"GAME-S01", "GAME-S02", "GAME-S03"}
 
 

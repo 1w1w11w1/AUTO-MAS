@@ -9,20 +9,82 @@ from uuid import uuid4
 
 import pytest
 
-from app.config import ConfigCollection
+from app.config import ConfigCollection, config_manager
 from app.core import Config, Publisher
 from app.core.background_tasks import BackgroundTaskRegistry
 from app.core.ws import protocol
 from app.models.config import (
     GeneralConfig,
+    GeneralUserConfig,
     QueueConfig,
     QueueItem,
 )
 from app.models.task import TaskMode, TaskTriggerReason
 from app.task.general.manager import GeneralManager
+from app.utils import io
 from app.utils.contracts.power import PowerSignal
 from tests.support.scheduler import Builtin
 from tests.support.scheduler import scheduler as scheduler
+
+
+@pytest.mark.asyncio
+async def test_unavailable_script_cannot_start(scheduler, tmp_path, monkeypatch):
+    manager, *_ = scheduler
+    path = tmp_path / "invalid.yaml"
+    uid = str(uuid4())
+    io.write_file(
+        path,
+        {
+            "order": [{"uid": uid, "type": "GeneralConfig"}],
+            "data": {uid: {"Info": {"Name": ["invalid"]}}},
+        },
+    )
+    scripts = ConfigCollection.build([GeneralConfig], plugin_records=True, file=path)
+    await scripts.activate()
+    monkeypatch.setattr(Config, "ScriptConfig", scripts)
+    monkeypatch.setitem(config_manager._collections, "ScriptConfig", scripts)
+    queues = Config.QueueConfig
+    qid = queues.add(QueueConfig, payload={"Info": {"Name": "queue"}})
+    await queues.commit()
+    payload = {"Info": {"ScriptId": uid}}
+    items = queues[qid].QueueItem
+    existing = items.add(QueueItem, payload=payload)
+    await items.commit()
+    await Config.update_queue_item(str(qid), str(existing), payload)
+    assert str(items[existing].Info.ScriptId) == uid
+    with pytest.raises(ValueError, match="托管不可用"):
+        await Config.add_queue_item(str(qid), payload=payload)
+    empty, _ = await Config.add_queue_item(str(qid))
+    with pytest.raises(ValueError, match="托管不可用"):
+        await Config.update_queue_item(str(qid), str(empty), payload)
+    assert items[empty].Info.ScriptId == "-"
+    with pytest.raises(ValueError, match="托管不可用"):
+        await manager.start(
+            TaskMode.AUTO_PROXY, {0: {"uid": "-", "children": {0: {"uid": uid}}}}
+        )
+    assert not manager.task_handler
+
+
+@pytest.mark.asyncio
+async def test_manual_scripts_follow_request_order(scheduler):
+    manager, scripts, _, first = scheduler
+    second = scripts.add(GeneralConfig, payload={"Info": {"Name": "second"}})
+    await scripts.commit()
+    scripts[second].UserData.add(
+        GeneralUserConfig,
+        payload={"Info": {"Name": "user", "Status": True, "RemainedDay": -1}},
+    )
+    await scripts[second].UserData.commit()
+    children = {i: {"uid": str(uid)} for i, uid in enumerate((second, first))}
+    uid = await manager.start(
+        TaskMode.AUTO_PROXY, {0: {"uid": "-", "children": children}}
+    )
+    run = manager.task_handler[uid]
+    await asyncio.wait_for(run.accomplish.wait(), 4)
+    assert [item.info.name for item in run.task_info.script_list] == [
+        "second",
+        "script",
+    ]
 
 
 @pytest.mark.asyncio

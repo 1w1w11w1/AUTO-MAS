@@ -1,4 +1,4 @@
-"""真实启动链：必需插件缺失或未就绪时按插件加载阶段失败，配置原样保留；就绪时照常启用。
+"""真实启动链：旧库迁移缺少必要实现时保留检查点，常规启动保留不可用配置并报告错误。
 
 每个用例在独立子进程里跑真实的 ``Config.check_data`` / ``init_config``（见
 ``tests/support/business_startup.py``）。宿主用例只使用临时目录里的合成插件，
@@ -77,7 +77,7 @@ def site_of(root: Path, managed: bool) -> Path:
                 "purelib", "venv", vars={"base": str(venv), "platbase": str(venv)}
             )
         )
-    return root / "plugins/pypi/site-packages"
+    return root / "dev-venv/site-packages"
 
 
 BASE_CODE = """\
@@ -240,8 +240,7 @@ managed = bool(os.getenv("AUTO_MAS_OPERATION_ID"))
 
 async def run():
     try:
-        with no_install(unavailable=not managed):
-            await Config.check_data(prepare_plugins=Plugin.initialize)
+        await Config.check_data(prepare_plugins=Plugin.initialize)
         raise AssertionError("缺必需插件未中止启动")
     except AssertionError:
         raise
@@ -253,11 +252,10 @@ async def run():
         assert missing_of(error) == [
             ("maaend_adapter", "auto-mas-maaend-adapter", "not_installed")
         ], failure.missing
-        assert installs == ([] if managed else ["install"]), installs
 
 asyncio.run(main(run))
 """
-    run_startup(root, body, managed=managed, managed_site=site if managed else None)
+    run_startup(root, body, managed=managed, managed_site=site)
     assert snapshot(root) == original
     assert data_version(root) == "v2.2"
 
@@ -266,7 +264,7 @@ asyncio.run(main(run))
 def test_reinstall_after_registry_loses_record_is_enabled(tmp_path, managed):
     """补包就绪 → 撤包 → 注册表也没有了记录再补包：按存量配置要求启用，照常就绪。
 
-    原注册表里没有记录就没有用户的停用意图；撤包期间的启动按 ``not_installed`` 拦住。
+    原注册表里没有记录就没有用户的停用意图；撤包期间的启动报告 ``not_installed``，保留游戏配置。
     """
     root = game_root(tmp_path / "user", "MuMuGame")
     site = site_of(root, managed)
@@ -279,8 +277,7 @@ def test_reinstall_after_registry_loses_record_is_enabled(tmp_path, managed):
     )
     ready = r"""
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
+    await Config.check_data(prepare_plugins=Plugin.initialize)
     record = Config.plugin_registry.by_name("mumu_adapter")
     assert (record.info.source, record.info.version, record.info.state, record.info.enabled) == (
         "installed", "0.2.0", PluginState.ENABLED, True
@@ -290,18 +287,14 @@ asyncio.run(main(run))
 """
     missing = r"""
 async def run():
-    try:
-        with no_install():
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("撤包后未中止启动")
-    except BusinessStartupError as error:
-        assert missing_of(error) == [
-            ("mumu_adapter", "auto-mas-mumu-adapter", "not_installed")
-        ], error.missing
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("mumu_adapter", "auto-mas-mumu-adapter", "not_installed")
+    ]
 
 asyncio.run(main(run))
 """
-    kwargs = {"managed": managed, "managed_site": site if managed else None}
+    kwargs = {"managed": managed, "managed_site": site}
     run_startup(root, ready, **kwargs)
     assert data_version(root) == "v2.5"
     baseline = game_snapshot(root)
@@ -323,8 +316,8 @@ asyncio.run(main(run))
 
 
 @MODES
-def test_v23_configured_game_adapter_missing_fails_as_plugin_load(tmp_path, managed):
-    """v2.3 的 games.yaml 配了 MuMu 但没装游戏适配器：按插件加载阶段列出该包，配置不变。"""
+def test_v23_configured_game_adapter_missing_keeps_host_available(tmp_path, managed):
+    """v2.3 的 games.yaml 配了 MuMu 但没装游戏适配器：启动后仍能定位缺失的包，配置不变。"""
     body = r"""
 game = "6f2b1f31-9a44-4d13-8b9e-19f7d2c3a301"
 io.write_file(Config.config_path / "scripts.yaml", {"order": [], "data": {}})
@@ -337,27 +330,19 @@ originals = {name: (Config.config_path / name).read_bytes() for name in names}
 data_version("v2.3")
 
 async def run():
-    try:
-        with no_install():
-            await Config.init_config(prepare_plugins=Plugin.initialize)
-        raise AssertionError("已配置游戏的适配器缺失未中止启动")
-    except BusinessStartupError as error:
-        failure = settle_business_failure(error)
-        assert (failure.stage, failure.code) == (
-            "plugin_load", "BUSINESS_REQUIRED_PLUGIN_MISSING"
-        ), failure
-        assert missing_of(error) == [
-            ("mumu_adapter", "auto-mas-mumu-adapter", "not_installed")
-        ], failure.missing
-        for name in names:
-            assert (Config.config_path / name).read_bytes() == originals[name], name
-        assert data_version() == "v2.3"
+    await Config.init_config(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("mumu_adapter", "auto-mas-mumu-adapter", "not_installed")
+    ]
+    for name in names:
+        assert (Config.config_path / name).read_bytes() == originals[name], name
+    assert data_version() == "v2.5"
 
 asyncio.run(main(run))
 """
     site = tmp_path / "managed-site"
     site.mkdir()
-    run_startup(tmp_path, body, managed=managed, managed_site=site if managed else None)
+    run_startup(tmp_path, body, managed=managed, managed_site=site)
 
 
 TOOL_CODE = """\
@@ -392,12 +377,11 @@ def test_configured_tool_import_failure_preserves_tools_for_repair(tmp_path):
 data_version("v2.4")
 
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
-        await Plugin.enable(Config.plugin_registry.by_name("probe_tool"))
-        (tool,) = Config.ToolConfig.values()
-        tool.options.count = 42
-        await tool.commit()
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    await Plugin.enable(Config.plugin_registry.by_name("probe_tool"))
+    (tool,) = Config.ToolConfig.values()
+    tool.options.count = 42
+    await tool.commit()
 
 asyncio.run(main(run))
 """
@@ -407,18 +391,10 @@ asyncio.run(main(run))
     install_plugin(site, package, "probe_tool", "1.0.0", "raise ImportError('broken')")
     broken = r"""
 async def run():
-    try:
-        with no_install():
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("配置所需的工具加载失败却继续启动")
-    except BusinessStartupError as error:
-        failure = settle_business_failure(error)
-        assert (failure.stage, failure.code) == (
-            "plugin_load", "BUSINESS_REQUIRED_PLUGIN_MISSING"
-        ), failure
-        assert missing_of(error) == [
-            ("probe_tool", "auto-mas-probe-tool", "load_failed")
-        ], failure.missing
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("probe_tool", "auto-mas-probe-tool", "load_failed")
+    ]
 
 asyncio.run(main(run))
 """
@@ -427,10 +403,9 @@ asyncio.run(main(run))
     install_plugin(site, package, "probe_tool", "1.0.0", TOOL_CODE)
     repaired = r"""
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
-        (tool,) = Config.ToolConfig.values()
-        assert tool.options.count == 42
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    (tool,) = Config.ToolConfig.values()
+    assert tool.options.count == 42
 
 asyncio.run(main(run))
 """
@@ -449,38 +424,30 @@ def test_failed_tool_reload_cleans_config_before_disable(tmp_path):
     setup = r"""
 from pathlib import Path
 import pytest
-from app.plugin.errors import PluginOperationError, PluginPrecheckError
+from app.plugin.errors import PluginPrecheckError
 
 data_version("v2.4")
 
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
-        record = Config.plugin_registry.by_name("probe_tool")
-        await Plugin.enable(record)
-        (tool,) = Config.ToolConfig.values()
-        tool.options.count = 42
-        await tool.commit()
-        ticket = await tool.lock_s()
-        try:
-            with pytest.raises(PluginPrecheckError, match="工具配置"):
-                await Plugin.reload(record)
-            assert Config.ToolConfig[tool.uid].options.count == 42
-        finally:
-            await tool.unlock(ticket)
-        Path("fail-enable").touch()
-        with pytest.raises(PluginOperationError, match="probe enable failed"):
-            await Plugin.reload(record)
-        assert record.info.state == PluginState.FAULT_RUNTIME and record.info.enabled
-        assert tool.deleted and not list(Config.ToolConfig.values())
-        assert "ProbeTool" not in Config.ToolConfig.entry_types
-        assert record.uid not in Plugin.tool_types
-        await record.on_disable()
-        assert not record.info.enabled
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    record = Config.plugin_registry.by_name("probe_tool")
+    await Plugin.enable(record)
+    (tool,) = Config.ToolConfig.values()
+    tool.options.count = 42
+    await tool.commit()
+    ticket = await tool.lock_s()
+    try:
+        with pytest.raises(PluginPrecheckError, match="工具配置"):
+            await Plugin.disable(record)
+        assert Config.ToolConfig[tool.uid].options.count == 42
+    finally:
+        await tool.unlock(ticket)
+    await record.on_disable()
+    assert not record.info.enabled
 
 asyncio.run(main(run))
 """
-    run_startup(tmp_path, setup)
+    run_startup(tmp_path, setup, managed_site=site_of(tmp_path, False))
     health = start_main(tmp_path, "restart")["health"]
     assert health["businessStatus"] == "ready", health
 
@@ -525,8 +492,7 @@ async def refuses_this_platform(record):
 
 
 async def run():
-    with no_install():
-        await Config.init_config(prepare_plugins=Plugin.initialize)
+    await Config.init_config(prepare_plugins=Plugin.initialize)
     presets = [name for name, _ in default_game_plugins()]
     assert "general_emulator_adapter" in presets
     states, refused = {}, set()
@@ -583,8 +549,7 @@ io.write_file(Config.config_path / "games.yaml", {
 data_version("v2.3")
 
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
+    await Config.check_data(prepare_plugins=Plugin.initialize)
 
 asyncio.run(main(run))
 """
@@ -601,16 +566,12 @@ names = ("scripts.yaml", "games.yaml")
 originals = {name: (Config.config_path / name).read_bytes() for name in names}
 
 async def run():
-    try:
-        with no_install():
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("用户停用的必需插件未中止启动")
-    except BusinessStartupError as error:
-        assert missing_of(error) == [
-            ("general_emulator_adapter", "auto-mas-general-emulator-adapter", "disabled")
-        ], error.missing
-        for name in names:
-            assert (Config.config_path / name).read_bytes() == originals[name], name
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("general_emulator_adapter", "auto-mas-general-emulator-adapter", "disabled")
+    ]
+    for name in names:
+        assert (Config.config_path / name).read_bytes() == originals[name], name
 
 asyncio.run(main(run))
 """
@@ -626,7 +587,7 @@ def test_stale_package_then_compliant_package_is_taken_over(tmp_path, managed):
     """
     root = game_root(tmp_path / "user", "MuMuGame")
     site = site_of(root, managed)
-    kwargs = {"managed": managed, "managed_site": site if managed else None}
+    kwargs = {"managed": managed, "managed_site": site}
     baseline = game_snapshot(root)
     install_plugin(
         site,
@@ -637,14 +598,10 @@ def test_stale_package_then_compliant_package_is_taken_over(tmp_path, managed):
     )
     stale = r"""
 async def run():
-    try:
-        with no_install(unavailable=True):
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("低于下限的旧包未中止启动")
-    except BusinessStartupError as error:
-        assert missing_of(error) == [
-            ("mumu_adapter", "auto-mas-mumu-adapter", "version_mismatch")
-        ], error.missing
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("mumu_adapter", "auto-mas-mumu-adapter", "version_mismatch")
+    ]
     record = Config.plugin_registry.by_name("mumu_adapter")
     assert (record.info.enabled, record.info.auto_registered) == (False, True), (
         record.info
@@ -654,7 +611,7 @@ asyncio.run(main(run))
 """
     run_startup(root, stale, **kwargs)
     assert game_snapshot(root) == baseline
-    assert data_version(root) == "v2.3"
+    assert data_version(root) == "v2.5"
 
     install_plugin(
         site,
@@ -665,8 +622,7 @@ asyncio.run(main(run))
     )
     ready = r"""
 async def run():
-    with no_install():
-        await Config.check_data(prepare_plugins=Plugin.initialize)
+    await Config.check_data(prepare_plugins=Plugin.initialize)
     record = Config.plugin_registry.by_name("mumu_adapter")
     assert (record.info.state, record.info.enabled, record.info.auto_registered) == (
         PluginState.ENABLED, True, False
@@ -692,14 +648,10 @@ def test_user_disabled_discovered_adapter_stays_disabled(tmp_path):
     )
     stale = r"""
 async def run():
-    try:
-        with no_install(unavailable=True):
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("低于下限的旧包未中止启动")
-    except BusinessStartupError as error:
-        assert missing_of(error) == [
-            ("mumu_adapter", "auto-mas-mumu-adapter", "version_mismatch")
-        ], error.missing
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("mumu_adapter", "auto-mas-mumu-adapter", "version_mismatch")
+    ]
     record = Config.plugin_registry.by_name("mumu_adapter")
     assert (record.info.enabled, record.info.auto_registered) == (False, True), (
         record.info
@@ -710,7 +662,7 @@ async def run():
 
 asyncio.run(main(run))
 """
-    run_startup(root, stale)
+    run_startup(root, stale, managed_site=site)
     assert game_snapshot(root) == baseline
 
     install_plugin(
@@ -722,18 +674,14 @@ asyncio.run(main(run))
     )
     disabled = r"""
 async def run():
-    try:
-        with no_install():
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("用户停用的必需插件未中止启动")
-    except BusinessStartupError as error:
-        assert missing_of(error) == [
-            ("mumu_adapter", "auto-mas-mumu-adapter", "disabled")
-        ], error.missing
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [
+        ("mumu_adapter", "auto-mas-mumu-adapter", "disabled")
+    ]
 
 asyncio.run(main(run))
 """
-    run_startup(root, disabled)
+    run_startup(root, disabled, managed_site=site)
     assert game_snapshot(root) == baseline
 
 
@@ -752,24 +700,10 @@ original = path.read_bytes()
 data_version("v2.3")
 
 async def run():
-    try:
-        with no_install():
-            await Config.check_data(prepare_plugins=Plugin.initialize)
-        raise AssertionError("低于下限的专项未中止启动")
-    except BusinessStartupError as error:
-        failure = settle_business_failure(error)
-        assert (failure.stage, failure.code) == (
-            "plugin_load", "BUSINESS_REQUIRED_PLUGIN_MISSING"
-        ), failure
-        assert failure.to_health()["missingPackages"] == [{
-            "packageName": "auto-mas-maa-adapter",
-            "pluginId": "maa_adapter",
-            "installedVersion": "0.1.0",
-            "reason": "version_mismatch",
-            "errorType": None,
-        }], failure.missing
-        assert path.read_bytes() == original
-        assert data_version() == "v2.3"
+    await Config.check_data(prepare_plugins=Plugin.initialize)
+    assert startup_diagnostics() == [("maa_adapter", "auto-mas-maa-adapter", "version_mismatch")]
+    assert path.read_bytes() == original
+    assert data_version() == "v2.5"
 
 asyncio.run(main(run))
 """

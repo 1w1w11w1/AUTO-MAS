@@ -2,6 +2,22 @@
 
 本文说明 `dev` 分支中桌面端的启动预检、插件批量变更、整包升级和同 SDK 热更，以及跨进程交接和失败恢复的处理顺序。源码开发继续使用热重载。完整时序图见[父任务 #2435](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/2435)。
 
+## 隔离分支的变更
+
+下文记录旧版 T17 的验收基线。当前分支的插件包变更遵循[配置隔离方案](config-isolation-plan.md)，其中卸载回调、删除配置、Python 启动补装和按配置引用禁止卸载的步骤已经退役。
+
+~~~mermaid
+flowchart LR
+    A[插件中心草稿] --> B[确认批次]
+    B --> C[Runtime 准备并切换环境]
+    C --> D[新后端核对实装与登记]
+    D -->|成功| E[完成，保留配置和引用]
+    D -->|失败| F[回退，恢复原登记]
+    G[旧目录发行包元数据] -.首次接管.-> C
+~~~
+
+旧目录 plugins/pypi/site-packages 仅在受管标记缺失时供桌面端盘点。旧目录中的代码、待切换文件和缓存都不会加入 Python 搜索路径。已有配置引用仅用于展示和诊断。核心插件、候选批次明确选中的插件以及历史版本迁移确实需要的类型仍须就绪。
+
 ## 实现与验收范围
 
 Electron 主进程负责[启动接管与恢复](../../frontend/electron/services/startupHandoff.ts)、[在线插件批次](../../frontend/electron/services/pluginBatchService.ts)、[整包升级](../../frontend/electron/services/fullUpgrade.ts)和[同 SDK 热更](../../frontend/electron/services/onlineHotUpdate.ts)。在线批次由旧后端在换入前[备份并执行插件变更](../../app/core/plugin/batch_lifecycle.py)，新后端完成插件加载、配置迁移和业务初始化后报告就绪。Electron 记录提交结果后再放行业务。

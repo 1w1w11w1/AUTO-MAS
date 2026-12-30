@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vite-plus/test'
 import { fetchCatalog, releasePreview, checkReleaseYanks, sliceCatalog } from './releaseCatalog'
-import { readReleaseRegistry, retainedImpact } from './releaseRegistry'
+import { installedSnapshot, readReleaseRegistry, retainedImpact } from './releaseRegistry'
 import { readSolverInputPreview } from './solverInputPreview'
 import type { RuntimeSolverInput } from './client'
 
@@ -325,6 +325,7 @@ it('无现役解释器时从保留登记和配置索引列出依赖者与受影�
           pluginName: 'test',
           action: 'uninstall',
           dependents: ['other'],
+          protected: false,
           affectedData: { scripts: 2, plans: 1, games: 0 },
         }),
         expect.objectContaining({
@@ -382,6 +383,45 @@ it('已有缺包记录保留发行身份，只作为排除项，停用但有包�
     const missing = new Map<string, string>()
     expect((await readReleaseRegistry(root, missing))?.map(p => p.pluginName)).toEqual(['disabled'])
     expect([...missing]).toEqual([['old', 'old-pkg']])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+it('首次接管只读旧包清单，候选换入后忽略残留，回退仍能重试', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mas-plugin-import-'))
+  try {
+    const venv = join(root, 'runtime/environment/venv')
+    const site = join(
+      venv,
+      process.platform === 'win32' ? 'Lib/site-packages' : 'lib/python3.12/site-packages'
+    )
+    const old = join(root, 'plugins/pypi/site-packages/probe-1.0.dist-info')
+    mkdirSync(old, { recursive: true })
+    mkdirSync(site, { recursive: true })
+    const metadata = 'Name: probe\nVersion: 1.0\nKeywords: auto-mas-plugin, auto-mas-id:probe\n'
+    writeFileSync(join(old, 'METADATA'), metadata)
+    const marker = join(venv, 'auto-mas-managed-plugins.marker')
+    const retained = [
+      {
+        packageName: 'probe',
+        pluginName: 'probe',
+        version: '1.0',
+        enabled: false,
+        requiresDist: [],
+      },
+    ]
+    expect((await installedSnapshot(site, root, retained)).installed).toEqual(retained)
+    expect((await installedSnapshot(site, root, [])).packages).toEqual({ probe: '1.0' })
+    writeFileSync(marker, '')
+    expect((await installedSnapshot(site, root, [])).installed).toEqual([])
+    rmSync(marker)
+    expect((await installedSnapshot(site, root, [])).packages).toEqual({ probe: '1.0' })
+    const current = join(site, 'probe-2.0.dist-info')
+    mkdirSync(current)
+    writeFileSync(join(current, 'METADATA'), metadata.replace('1.0', '2.0'))
+    expect((await installedSnapshot(site, root, [])).packages).toEqual({ probe: '2.0' })
+    expect(readFileSync(join(old, 'METADATA'), 'utf8')).toBe(metadata)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 「已安装」页签：按核心、专项适配、扩展、本地源码可折叠分组的紧凑卡片网格。
- * 点击卡片打开右侧详情抽屉；停用/卸载依然走 LifecycleGuardDialog 拦截保护。
+ * 点击卡片打开右侧详情抽屉；插件变更在重启后生效。
  */
 import { computed, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -19,7 +19,6 @@ import {
 } from '../pluginCenterModel'
 import { usePluginCenter } from '../usePluginCenter'
 import InstalledRow from './InstalledRow.vue'
-import LifecycleGuardDialog from './LifecycleGuardDialog.vue'
 import { useInstalledActions } from './useInstalledActions'
 
 const SKELETON_CARDS = 4
@@ -151,15 +150,6 @@ const handleDrawerInstall = (entry: MarketEntryView) => {
       @close="detailUid = null"
       @lifecycle="(view, action) => actions.request(view, action)"
       @install="handleDrawerInstall"
-    />
-
-    <LifecycleGuardDialog
-      :view="actions.guardView.value"
-      :action="actions.guardAction.value"
-      :decision="actions.guardDecision.value"
-      :usage-loading="data.usage.loading.value"
-      @close="actions.closeGuard"
-      @retry="actions.retryUsage"
     />
   </div>
 </template>

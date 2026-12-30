@@ -9,7 +9,6 @@ import { DownOutlined, StarOutlined, UpOutlined } from '@ant-design/icons-vue'
 import NoData from '@/shared/ui/NoData.vue'
 import PluginAvatar from '../components/PluginAvatar.vue'
 import PluginDetailDrawer from '../components/PluginDetailDrawer.vue'
-import LifecycleGuardDialog from '../installed/LifecycleGuardDialog.vue'
 import { useInstalledActions } from '../installed/useInstalledActions'
 import MarketCard from './MarketCard.vue'
 import { useMarketGrid } from './useMarketGrid'
@@ -142,15 +141,6 @@ const install = (entry: MarketEntryView) => {
       @close="detailUid = null"
       @lifecycle="(view, action) => installedActions.request(view, action)"
       @install="install"
-    />
-
-    <LifecycleGuardDialog
-      :view="installedActions.guardView.value"
-      :action="installedActions.guardAction.value"
-      :decision="installedActions.guardDecision.value"
-      :usage-loading="data.usage.loading.value"
-      @close="installedActions.closeGuard"
-      @retry="installedActions.retryUsage"
     />
   </div>
 </template>

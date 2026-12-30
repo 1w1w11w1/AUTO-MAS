@@ -641,7 +641,9 @@ class _GameManager:
             return cleared
         game = Config.GameConfig.get(binding.game_id)
         if game is None:
-            return cleared
+            return (
+                None if Config.GameConfig.contains_record(binding.game_id) else cleared
+            )
         device = game.devices.get(binding.device_id)
         if device is not None:
             return None

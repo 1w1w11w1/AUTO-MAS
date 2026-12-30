@@ -19,8 +19,8 @@ from app.plugin.types import LifecycleContext, PluginState
 
 if TYPE_CHECKING:
     from app.models.config import PluginRecord
-    from app.plugin.base.game import GameAdapterPlugin, GameTypeDecl
-    from app.plugin.base.script import ScriptAdapterPlugin, ScriptTypeDecl
+    from app.plugin.base.game import GameAdapterPlugin
+    from app.plugin.base.script import ScriptAdapterPlugin
     from app.plugin.base.tool import ToolPlugin
 
 
@@ -31,26 +31,22 @@ def _locked_subtree(node: ConfigNode) -> bool:
 
 
 async def _register_type[T: ConfigNode](
-    collection: ConfigCollection[T], cls: type[T], previous: type[T] | None
+    collection: ConfigCollection[T], cls: type[T]
 ) -> bool:
-    """返回是否新增登记。清理回滚后，普通启用也可能需要替换本插件留下的旧类。"""
+    """返回是否新增登记。"""
     if collection.activation_state == NodeState.INACTIVE:
         collection.register_initial_type(cls)
         return True
 
-    if previous is not None and previous.__name__ != cls.__name__:
-        raise ValueError(f"重载不能改变配置类名：{previous.__name__}")
     current = collection.entry_types.get(cls.__name__)
     if current is None:
         collection.add_type(cls)
-    elif current is not previous:
-        raise ValueError(f"Entry 类型名冲突: {cls.__name__!r} 已由其他类型占用")
     elif current is cls:
         return False
     else:
-        collection.reload_type(cls)
+        raise ValueError(f"Entry 类型名冲突: {cls.__name__!r} 已由其他类型占用")
     await collection.commit()
-    return current is None
+    return True
 
 
 async def _remove_type[T: ConfigNode](
@@ -87,32 +83,15 @@ class _ExtensionRuntime:
         return LifecycleContext(self.record.info.lifecycle_context)
 
 
-@dataclass
-class GameRegistrationSnapshot:
-    """游戏适配回滚记录：新增类型标志与重载前的类。"""
-
-    previous: GameTypeDecl | None
-    game_type_added: bool = False
-
-
-@dataclass
-class ScriptRegistrationSnapshot:
-    """保存本插件上一次的声明和本次新增的类型。"""
-
-    previous: ScriptTypeDecl | None
-    script_type_added: bool = False
-    plan_type_added: bool = False
-
-
 class GameAdapterRuntime(_ExtensionRuntime):
     def __init__(self, plugin: GameAdapterPlugin) -> None:
-        """绑定游戏、设备和控制器声明，并初始化宿主注册失败时使用的回滚快照。"""
+        """绑定游戏、设备和控制器声明，并初始化宿主注册失败时使用的回滚标记。"""
         super().__init__(plugin)
         self.decl = plugin.decl
         self.game_class = plugin.game_class
         self.device_class = plugin.device_class
         self.control_class = plugin.control_class
-        self._system_rollback: GameRegistrationSnapshot | None = None
+        self._game_type_added = False
 
     def instances(self) -> Iterable[ConfigNode]:
         """从宿主游戏配置集合中筛选属于当前游戏插件的实例，供生命周期处理。"""
@@ -144,48 +123,17 @@ class GameAdapterRuntime(_ExtensionRuntime):
             )
 
     async def system_enable(self) -> None:
-        """按语境登记或重载游戏配置类；reload 时保留游戏及嵌套设备身份。
-
-        顺序：快照 → 类型表 → ``Plugin.game_types``。
-        成功后保留 ``_system_rollback``，供同一次 enable 在 system_enable 之后失败时回滚。
-        """
+        """登记游戏配置类与控制器；失败时按 ``_game_type_added`` 对称回退。"""
         from app.core import Config
         from app.core.game_manager import GameManager
         from app.core.plugin import Plugin
 
-        if (
-            self.lifecycle_context == LifecycleContext.RELOAD_CASCADE
-            and self.record.uid in Plugin.game_types
-        ):
-            return
         game_class = self.game_class
         device_class = self.device_class
         control_class = self.control_class
 
-        rb = GameRegistrationSnapshot(Plugin.game_types.get(self.record.uid))
-        self._system_rollback = rb
-        rb.game_type_added = await _register_type(
-            Config.GameConfig,
-            game_class,
-            rb.previous.game_class if rb.previous else None,
-        )
-        if not rb.game_type_added:
-            for entry in list(Config.GameConfig.values()):
-                if not isinstance(entry, game_class):
-                    continue
-                # 父配置重建时已按新声明还原嵌套设备及 UID；单独动态登记的类型才另行换类。
-                existing = entry.devices.entry_types.get(device_class.__name__)
-                if existing is not None and existing is not device_class:
-                    entry.devices.reload_type(device_class)
-                    await entry.devices.commit()
-                ctrl = GameManager.create_control(
-                    config=entry, control_class=control_class
-                )
-                from app.models.config.game import game_control_created
-
-                await game_control_created.send_async(entry, control=ctrl)
-                await ctrl.refresh()
-        elif Config.GameConfig.activation_state == NodeState.ACTIVE:
+        self._game_type_added = await _register_type(Config.GameConfig, game_class)
+        if Config.GameConfig.activation_state == NodeState.ACTIVE:
             for entry in list(Config.GameConfig.values()):
                 if not isinstance(entry, game_class):
                     continue
@@ -207,22 +155,13 @@ class GameAdapterRuntime(_ExtensionRuntime):
         Plugin.game_types[self.record.uid] = self.decl
 
     async def system_disable(self) -> None:
-        """普通禁用：类型表 → 目录 → 清快照。重载语境三步都不做。"""
+        """禁用清理：类型表 → 目录 → 清标记。"""
         from app.core import Config
         from app.core.plugin import Plugin
 
-        if self.lifecycle_context in {
-            LifecycleContext.RELOAD,
-            LifecycleContext.RELOAD_CASCADE,
-        }:
-            return
-
-        # ── 1. 类型表 ──
         await _remove_type(Config.GameConfig, self.game_class)
-        # ── 2. 搜索/展示目录（仅本适配写入，也仅此处与 rollback 摘掉）──
         Plugin.game_types.pop(self.record.uid, None)
-        # ── 3. 清快照 ──
-        self._system_rollback = None
+        self._game_type_added = False
 
     async def system_rollback(
         self,
@@ -230,36 +169,17 @@ class GameAdapterRuntime(_ExtensionRuntime):
         lifecycle_context: LifecycleContext,
         exc: BaseException,
     ) -> None:
-        """按 ``_system_rollback`` 对称回退；终态顺序与 disable 一致：类型表 → 目录 → 清快照。"""
-        _ = exc
+        """按本次登记结果对称回退。"""
+        _ = (lifecycle_context, exc)
         from app.core import Config
         from app.core.plugin import Plugin
 
-        rb = self._system_rollback
         if during == PluginState.ENABLING:
-            if rb is None or lifecycle_context == LifecycleContext.RELOAD_CASCADE:
-                return
-            games = Config.GameConfig
-            if rb.game_type_added:
-                await _remove_type(games, self.game_class)
-            elif (
-                rb.previous
-                and games.entry_types.get(self.game_class.__name__) is self.game_class
-            ):
-                from app.core.game_manager import GameManager
-
-                games.reload_type(rb.previous.game_class)
-                await games.commit()
-                for entry in games.values():
-                    if isinstance(entry, rb.previous.game_class):
-                        GameManager.create_control(
-                            config=entry, control_class=rb.previous.control_class
-                        )
-            if rb.previous:
-                Plugin.game_types[self.record.uid] = rb.previous
-            else:
+            if self._game_type_added:
+                await _remove_type(Config.GameConfig, self.game_class)
+                self._game_type_added = False
+            if Plugin.game_types.get(self.record.uid) is self.decl:
                 Plugin.game_types.pop(self.record.uid, None)
-            self._system_rollback = None
             return
 
         if during in {PluginState.DISABLING, PluginState.UNLOADING}:
@@ -268,12 +188,13 @@ class GameAdapterRuntime(_ExtensionRuntime):
 
 class ScriptAdapterRuntime(_ExtensionRuntime):
     def __init__(self, plugin: ScriptAdapterPlugin) -> None:
-        """绑定脚本、用户和计划声明，初始化脚本配置注册的回滚快照。"""
+        """绑定脚本、用户和计划声明，初始化脚本配置注册的回滚标记。"""
         super().__init__(plugin)
         self.decl = plugin.decl
         self.script_type = plugin.script_type
         self.plan_type = plugin.plan_type
-        self._system_rollback: ScriptRegistrationSnapshot | None = None
+        self._script_type_added = False
+        self._plan_type_added = False
 
     def instances(self) -> Iterable[ConfigNode]:
         """从宿主脚本配置集合中筛选属于当前专项插件的实例，供卸载、重载等流程处理。"""
@@ -304,66 +225,39 @@ class ScriptAdapterRuntime(_ExtensionRuntime):
                     )
 
     async def system_enable(self) -> None:
-        """登记脚本类型、计划类型与类型目录。
-
-        顺序：快照 → 类型表 → ``Plugin.script_types``。用户类型域由 script_type 类体
-        声明（见 ``_validate_decl``），``UserExpander`` 经 ``Plugin.script_types`` 的 decl 取，
-        故此处既不补挂 add_type 也不另立索引。
-        成功后保留 ``_system_rollback``，供同一次 enable 在本方法之后失败时回滚。
-        """
+        """登记脚本类型、计划类型与类型目录。"""
         from app.core import Config
         from app.core.plugin import Plugin
 
-        ctx = self.lifecycle_context
-        if (
-            ctx == LifecycleContext.RELOAD_CASCADE
-            and self.record.uid in Plugin.script_types
-        ):
-            return
         script_type = self.script_type
         script_type.bind_runtime_signals()
         # [兼容旧专项] 根集合仍以旧专项联合类型公开；这里仅操作动态类型表。
         scripts = cast(ConfigCollection[ConfigEntry], Config.ScriptConfig)
         plans = cast(ConfigCollection[ConfigEntry], Config.PlanConfig)
 
-        rb = ScriptRegistrationSnapshot(Plugin.script_types.get(self.record.uid))
-        self._system_rollback = rb
-        rb.script_type_added = await _register_type(
-            scripts, script_type, rb.previous.script_type if rb.previous else None
-        )
+        self._script_type_added = await _register_type(scripts, script_type)
         if self.plan_type is not None:
-            rb.plan_type_added = await _register_type(
-                plans, self.plan_type, rb.previous.plan_type if rb.previous else None
-            )
+            self._plan_type_added = await _register_type(plans, self.plan_type)
 
-        # ── 2. 类型目录（仅本适配写入，也仅 disable / rollback 摘掉）──
         assert self.decl is not None
         Plugin.script_types[self.record.uid] = self.decl
 
     async def system_disable(self) -> None:
-        """普通禁用：类型表 → 目录 → 清快照。重载语境三步都不做。"""
+        """禁用清理：类型表 → 目录 → 清标记。"""
         from app.core import Config
         from app.core.plugin import Plugin
 
-        if self.lifecycle_context in {
-            LifecycleContext.RELOAD,
-            LifecycleContext.RELOAD_CASCADE,
-        }:
-            return
-
         script_type = self.script_type
         script_type.bind_runtime_signals()
-        # [兼容旧专项] 根集合仍以旧专项联合类型公开；这里仅操作动态类型表。
         scripts = cast(ConfigCollection[ConfigEntry], Config.ScriptConfig)
         plans = cast(ConfigCollection[ConfigEntry], Config.PlanConfig)
         async with config_manager.transaction():
             await _remove_type(scripts, script_type)
             if self.plan_type is not None:
                 await _remove_type(plans, self.plan_type)
-        # ── 2. 类型目录 ──
         Plugin.script_types.pop(self.record.uid, None)
-        # ── 3. 清快照 ──
-        self._system_rollback = None
+        self._script_type_added = False
+        self._plan_type_added = False
 
     async def system_rollback(
         self,
@@ -371,46 +265,26 @@ class ScriptAdapterRuntime(_ExtensionRuntime):
         lifecycle_context: LifecycleContext,
         exc: BaseException,
     ) -> None:
-        """按 ``_system_rollback`` 对称回退（设计 §7.4）；终态顺序与 disable 一致。"""
-        _ = exc
+        """按本次登记结果对称回退。"""
+        _ = (lifecycle_context, exc)
         from app.core import Config
         from app.core.plugin import Plugin
 
-        rb = self._system_rollback
         script_type = self.script_type
         script_type.bind_runtime_signals()
-        # [兼容旧专项] 根集合仍以旧专项联合类型公开；这里仅操作动态类型表。
         scripts = cast(ConfigCollection[ConfigEntry], Config.ScriptConfig)
         plans = cast(ConfigCollection[ConfigEntry], Config.PlanConfig)
 
         if during == PluginState.ENABLING:
-            if rb is None or lifecycle_context == LifecycleContext.RELOAD_CASCADE:
-                return
             async with config_manager.transaction():
-                if rb.script_type_added:
+                if self._script_type_added:
                     await _remove_type(scripts, script_type)
-                elif (
-                    rb.previous
-                    and scripts.entry_types.get(script_type.__name__) is script_type
-                ):
-                    scripts.reload_type(rb.previous.script_type)
-                    await scripts.commit()
-                if self.plan_type is not None:
-                    if rb.plan_type_added:
-                        await _remove_type(plans, self.plan_type)
-                    elif (
-                        rb.previous
-                        and rb.previous.plan_type
-                        and plans.entry_types.get(self.plan_type.__name__)
-                        is self.plan_type
-                    ):
-                        plans.reload_type(rb.previous.plan_type)
-                        await plans.commit()
-            if rb.previous:
-                Plugin.script_types[self.record.uid] = rb.previous
-            else:
+                    self._script_type_added = False
+                if self.plan_type is not None and self._plan_type_added:
+                    await _remove_type(plans, self.plan_type)
+                    self._plan_type_added = False
+            if Plugin.script_types.get(self.record.uid) is self.decl:
                 Plugin.script_types.pop(self.record.uid, None)
-            self._system_rollback = None
             return
 
         if during in {PluginState.DISABLING, PluginState.UNLOADING}:
@@ -430,7 +304,7 @@ async def ensure_tool_entry(
     entries = [entry for entry in tools.values() if type(entry) is cls]
     if len(entries) > 1:
         raise ValueError(f"工具配置重复：{cls.__name__}")
-    if not entries:
+    if not entries and not tools.has_unavailable_type(cls.__name__):
         tools.add(cls)
         await tools.commit()
 
@@ -444,7 +318,7 @@ class ToolPluginRuntime(_ExtensionRuntime):
         if cls is ToolEntry:
             cls = type(f"ToolEntry_{key}", (ToolEntry,), {})
         self.tool = ToolRegistration(key, cls)
-        self.previous: ToolRegistration | None = None
+        self._tool_type_added = False
 
     def instances(self) -> Iterable[ConfigNode]:
         from app.core import Config
@@ -468,12 +342,6 @@ class ToolPluginRuntime(_ExtensionRuntime):
         tools = Config.ToolConfig
         uid = self.record.uid
         cls = self.tool.tool_class
-        if (
-            self.lifecycle_context == LifecycleContext.RELOAD_CASCADE
-            and uid in Plugin.tool_types
-        ):
-            self.tool = Plugin.tool_types[uid]
-            return
         for owner, registration in Plugin.tool_types.items():
             if owner != uid and (
                 registration.key == self.tool.key
@@ -482,16 +350,8 @@ class ToolPluginRuntime(_ExtensionRuntime):
                 raise ValueError(
                     f"工具类型键或配置类名重复：{self.tool.key} / {cls.__name__}"
                 )
-        self.previous = Plugin.tool_types.get(uid)
-        if self.previous and (
-            self.previous.key != self.tool.key
-            or self.previous.tool_class.__name__ != cls.__name__
-        ):
-            raise ValueError("重载不能改变工具类型键或配置类名")
         async with config_manager.transaction():
-            await _register_type(
-                tools, cls, self.previous.tool_class if self.previous else None
-            )
+            self._tool_type_added = await _register_type(tools, cls)
             if tools.activation_state == NodeState.ACTIVE:
                 await ensure_tool_entry(tools, cls)
         Plugin.tool_types[uid] = self.tool
@@ -499,13 +359,9 @@ class ToolPluginRuntime(_ExtensionRuntime):
     async def system_disable(self) -> None:
         from app.core import Config, Plugin
 
-        if self.lifecycle_context in {
-            LifecycleContext.RELOAD,
-            LifecycleContext.RELOAD_CASCADE,
-        }:
-            return
         await _remove_type(Config.ToolConfig, self.tool.tool_class)
         Plugin.tool_types.pop(self.record.uid, None)
+        self._tool_type_added = False
 
     async def system_rollback(
         self,
@@ -513,20 +369,14 @@ class ToolPluginRuntime(_ExtensionRuntime):
         lifecycle_context: LifecycleContext,
         exc: BaseException,
     ) -> None:
+        _ = (lifecycle_context, exc)
         from app.core import Config, Plugin
 
         uid = self.record.uid
-        if (
-            during != PluginState.ENABLING
-            or lifecycle_context == LifecycleContext.RELOAD_CASCADE
-            or Plugin.tool_types.get(uid) is not self.tool
-        ):
+        if during != PluginState.ENABLING:
             return
-        tools = Config.ToolConfig
-        if self.previous:
-            tools.reload_type(self.previous.tool_class)
-            await tools.commit()
-            Plugin.tool_types[uid] = self.previous
-        else:
-            await _remove_type(tools, self.tool.tool_class)
+        if self._tool_type_added:
+            await _remove_type(Config.ToolConfig, self.tool.tool_class)
+            self._tool_type_added = False
+        if Plugin.tool_types.get(uid) is self.tool:
             Plugin.tool_types.pop(uid, None)

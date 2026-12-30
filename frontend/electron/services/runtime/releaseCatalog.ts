@@ -188,12 +188,8 @@ export function localPluginEntries(
       throw new Error('保留的插件登记与目标发行清单不匹配，请核对备份')
     if (!item) entries.set(plugin.pluginName, plugin)
   }
-  let impact: ReturnType<typeof retainedImpact> | undefined
-  if (dataRoot) impact = retainedImpact(dataRoot, retained, available)
-  if (dataRoot)
-    for (const [name, counts] of impact?.counts ?? []) {
-      if (counts.scripts || counts.plans || counts.games || counts.tools) required.add(name)
-    }
+  // 引用数量只展示影响范围，已有配置不强制重装插件。
+  const impact = dataRoot ? retainedImpact(dataRoot, retained, available) : undefined
   // 登记中的依赖用于展示，实际能否卸载由本轮目标锁裁定。
   const dependents = new Map<string, Set<string>>()
   for (const plugin of retained) {

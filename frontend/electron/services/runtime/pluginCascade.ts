@@ -45,9 +45,7 @@ export function nextRemoval(
         !selected.includes(p.pluginName) &&
         !requested.includes(p.pluginName) &&
         !p.protected &&
-        p.affectedData &&
-        !p.affectedData.scripts &&
-        !p.affectedData.plans
+        !!p.affectedData
     )
     if (choice) return choice.pluginName
   }

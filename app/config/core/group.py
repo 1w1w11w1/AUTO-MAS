@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from uuid import UUID
@@ -33,7 +34,7 @@ from ..fields import (
 )
 from ..fields.hints import UI_MASKED_VALUE, UiVisibility
 from ..fields.ref import validate_trigger_command
-from ..task_fields import _under_task_writes
+from ..task_fields import _same_task_value, _under_task_writes
 from ..types import TzMarker
 from .node import ExportContext, NodeState
 from .staging import StagedOp
@@ -103,6 +104,42 @@ class ConfigGroup(BaseModel):
 
     # ── 写路径 ──
 
+    @classmethod
+    def _has_custom_validators(cls) -> bool:
+        hooks = cls.__pydantic_decorators__
+        # ConfigGroup 自带的 UTC 转换只返回当前值，不需要额外隔离。
+        return bool(
+            hooks.model_validators
+            or hooks.field_validators.keys()
+            - ConfigGroup.__pydantic_decorators__.field_validators.keys()
+        )
+
+    def _validate_single_write(
+        self, name: str, value: object, entry: ConfigEntry
+    ) -> None:
+        """仅在声明自定义校验器的分组使用，拒绝绕过普通赋值的同组写入。"""
+        # 事务工作区默认浅拷贝。隔离同组可变字段，避免 append 等原地修改污染父事务。
+        previous = {
+            key: self.__dict__[key]
+            for key in type(self).model_fields
+            if key != name and key in self.__dict__
+        }
+        self.__dict__.update(deepcopy(previous))
+        self.__dict__["_validating_field"] = name
+        try:
+            self.__pydantic_validator__.validate_assignment(
+                self, name, value, context={"entry": entry}
+            )
+        finally:
+            self.__dict__.pop("_validating_field", None)
+        for other, old in previous.items():
+            if other not in self.__dict__ or not _same_task_value(
+                old, self.__dict__[other]
+            ):
+                raise ValueError(f"校验 {name} 时禁止修改 {other}，请在事务中显式赋值")
+        # 不将校验使用的临时副本发布为其他字段的新值。
+        self.__dict__.update(previous)
+
     def __setattr__(self, name: str, value: object) -> None:
         fields = type(self).model_fields
         if name.startswith("_") or name not in fields:
@@ -110,6 +147,8 @@ class ConfigGroup(BaseModel):
 
         field = fields[name]
         state: dict[str, object] = object.__getattribute__(self, "__dict__")
+        if "_validating_field" in state:
+            raise ValueError(f"校验器禁止直接修改 {name}，请在事务中显式赋值")
         entry = state.get("_entry")
         group = state.get("_group")
         if entry is None or group is None:

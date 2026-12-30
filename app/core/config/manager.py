@@ -55,15 +55,14 @@ from app.config import (
 )
 from app.core.business_readiness import business_stage
 from app.core.config.upgrade import (
+    activate_adapter_plugin,
     adapter_package,
-    install_adapter_plugin,
     upgrade_data,
 )
 from app.models.config import (
     CLASS_BOOK,
     PLAN_BOOK,
     EmulatorConfig,
-    GameSignAccountGroup,
     GeneralConfig,
     GeneralUserConfig,
     GlobalConfig,
@@ -256,10 +255,14 @@ class AppConfig:
             file=self.config_path / "plugin_catalog.yaml",
         )
         self.ToolConfig = ConfigCollection[ToolEntry].build(
-            [], name="ToolConfig", file=self.config_path / "plugin_tools.yaml"
+            [],
+            plugin_records=True,
+            name="ToolConfig",
+            file=self.config_path / "plugin_tools.yaml",
         )
         self.GameConfig = ConfigCollection[GameEntry].build(
             [GameEntry],
+            plugin_records=True,
             name="games",
             file=self.config_path / "games.yaml",
         )
@@ -268,10 +271,11 @@ class AppConfig:
         )
         self.PlanConfig = ConfigCollection[PlanConfigType].build(
             [item["config_class"] for item in PLAN_BOOK.values()],
+            plugin_records=True,
             name="PlanConfig",
         )
         self.ScriptConfig = ScriptConfigCollection.build(
-            list(CLASS_BOOK.values()), name="ScriptConfig"
+            list(CLASS_BOOK.values()), plugin_records=True, name="ScriptConfig"
         )
         self.QueueConfig = ConfigCollection[QueueConfig].build(
             [QueueConfig], name="QueueConfig"
@@ -381,7 +385,7 @@ class AppConfig:
 
         # check_data 创建数据版本库，后续启动沿用该库，不再尝试安装默认插件。
         # 受管环境的预置插件由 Runtime 批次换入：这里只加载并启用已装好的预置插件，
-        # 缺的不在进程内下载（install_adapter_plugin 的受管分支），按警告跳过。
+        # 缺的不在进程内下载，按警告跳过。
         first_start = (
             prepare_plugins is not None
             and not self.database_path.exists()
@@ -397,15 +401,15 @@ class AppConfig:
         if first_start:
             from app.core.config.upgrade import default_game_plugins
 
-            with startup_stage("后端/配置/首次安装游戏管理插件"):
+            with startup_stage("后端/配置/首次激活游戏管理插件"):
                 try:
                     async with asyncio.timeout(DEFAULT_GAME_PLUGIN_INSTALL_TIMEOUT):
                         for name, package in default_game_plugins():
                             try:
-                                await install_adapter_plugin(name, package)
+                                await activate_adapter_plugin(name, package)
                             except Exception as error:
                                 logger.opt(exception=True).warning(
-                                    f"首次安装游戏管理插件 {package} 失败：{error}"
+                                    f"首次激活游戏管理插件 {package} 失败：{error}"
                                 )
                 except TimeoutError:
                     logger.warning("首次安装游戏管理插件超时，可在插件市场手动安装")
@@ -1472,6 +1476,15 @@ class AppConfig:
         index = data["order"]
         return list(index), data["data"]
 
+    def require_script(self, script_id: str | uuid.UUID) -> ScriptConfigType:
+        """已有引用可以保留，执行任务和新建绑定必须拿到可用实例。"""
+        script = self.ScriptConfig.get(script_id)
+        if script is not None:
+            return script
+        if script_id != "-" and self.ScriptConfig.contains_record(script_id):
+            raise ValueError(f"托管不可用：{script_id}，请检查插件版本和配置")
+        raise ValueError(f"托管不存在：{script_id}")
+
     async def add_queue_item(
         self, queue_id: str, *, payload: dict[str, Any] | None = None
     ) -> tuple[uuid.UUID, QueueItem]:
@@ -1481,6 +1494,10 @@ class AppConfig:
 
         queue_uid = uuid.UUID(queue_id)
 
+        if payload:
+            script_id = QueueItem.model_validate(payload).Info.ScriptId
+            if script_id != "-":
+                self.require_script(script_id)
         uid = self.QueueConfig[queue_uid].QueueItem.add(QueueItem, payload=payload)
         await self.QueueConfig[queue_uid].QueueItem.commit()
         config = self.QueueConfig[queue_uid].QueueItem[uid]
@@ -1513,13 +1530,17 @@ class AppConfig:
             script_id = (
                 patch.Info.ScriptId if "ScriptId" in info else item.Info.ScriptId
             )
+            changed = str(script_id) != str(item.Info.ScriptId)
+            if changed:
+                if script_id != "-":
+                    self.require_script(script_id)
+                if item.Info.UserIds is not None and "UserIds" not in info:
+                    raise ValueError("更换托管时请选择新托管的账号范围")
             if (
-                str(script_id) != str(item.Info.ScriptId)
-                and item.Info.UserIds is not None
-                and "UserIds" not in info
+                "UserIds" in info
+                and patch.Info.UserIds is not None
+                and (changed or patch.Info.UserIds != item.Info.UserIds)
             ):
-                raise ValueError("更换托管时请选择新托管的账号范围")
-            if "UserIds" in info and patch.Info.UserIds is not None:
                 script = self.ScriptConfig.get(script_id) if script_id != "-" else None
                 users = patch.Info.UserIds
                 if script is None or any(

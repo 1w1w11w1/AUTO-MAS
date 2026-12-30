@@ -22,7 +22,6 @@ class StageKind(str, Enum):
     COLLECTION_SET_ORDER = "collection_set_order"
     COLLECTION_ADD_TYPE = "collection_add_type"
     COLLECTION_REMOVE_TYPE = "collection_remove_type"
-    COLLECTION_RELOAD_TYPE = "collection_reload_type"
     COLLECTION_REPLACE_TYPE = "collection_replace_type"
 
 
@@ -78,10 +77,6 @@ class StagedOp:
     @classmethod
     def collection_remove_type(cls, entry_type: type[ConfigNode]) -> StagedOp:
         return cls(kind=StageKind.COLLECTION_REMOVE_TYPE, entry_type=entry_type)
-
-    @classmethod
-    def collection_reload_type(cls, entry_type: type[ConfigNode]) -> StagedOp:
-        return cls(kind=StageKind.COLLECTION_RELOAD_TYPE, entry_type=entry_type)
 
     @classmethod
     def collection_replace_type(

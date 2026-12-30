@@ -48,7 +48,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const router = useRouter()
-const { data, lock } = usePluginCenter()
+const { batch, data, lock } = usePluginCenter()
 
 const busy = computed(() => lock.busy.value)
 const runningAction = computed(() =>
@@ -66,6 +66,7 @@ const showSettings = computed(() => showSettingsEntry(data.settingsVisibility(pr
 
 const primary = computed<PrimaryAction | null>(() => {
   const view = props.view
+  if (batch.isRemoving(view.pluginId)) return null
   // 一张卡片只放一个高优主按钮：更新 > 重载新代码 > 异常重试。
   if (view.upgrade && actionVisible(view.upgrade, 'install')) {
     const label = updateActionLabel(view.upgrade.version)
@@ -110,7 +111,11 @@ const menuActions = computed<MenuAction[]>(() => {
     },
   ]
   if (actionVisible(view, 'reload') && primary.value?.kind !== 'reload') items.push(item('reload'))
-  if (actionVisible(view, 'uninstall')) items.push(item('uninstall', true))
+  if (actionVisible(view, 'uninstall')) {
+    const remove = item('uninstall', !batch.isRemoving(view.pluginId))
+    if (batch.isRemoving(view.pluginId)) remove.label = t('bootstrap.misc.cancelRemoval')
+    items.push(remove)
+  }
   return items
 })
 

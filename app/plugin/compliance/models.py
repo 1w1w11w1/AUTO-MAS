@@ -234,7 +234,7 @@ def detect_host_commit(repo_root: Path) -> str:
 
 STATIC_RULES = tuple(
     f"{group}-S{i:02}"
-    for group, count in (("BASE", 14), ("GAME", 3), ("UI", 4))
+    for group, count in (("BASE", 15), ("GAME", 3), ("UI", 4))
     for i in range(1, count + 1)
 )
 

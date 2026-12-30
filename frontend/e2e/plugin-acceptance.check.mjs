@@ -66,7 +66,7 @@ test('固定 SDK 的真实配套插件与历史种子可以初始化', async () 
       process.env.AUTO_MAS_E2E_BAAH_WHEEL?.trim()
     ) {
       const manifest = JSON.parse(
-        await readFile(path.join(root, 'plugins', 'pypi', 'e2e-wheel-manifest.json'), 'utf8')
+        await readFile(path.join(root, 'e2e-fixtures', 'e2e-wheel-manifest.json'), 'utf8')
       )
       for (const item of manifest) {
         if (!item.plugin_id) continue

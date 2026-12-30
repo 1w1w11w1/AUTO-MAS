@@ -24,7 +24,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const { data, lock, installation } = usePluginCenter()
+const { batch, data, lock, installation } = usePluginCenter()
 
 /** 正在执行的启停卸载沿用过渡状态词条；卸载没有对应的运行状态，单列一条。 */
 const RUNNING_LABELS: Record<LifecycleAction, string> = {
@@ -40,6 +40,11 @@ const summaryText = computed(() => {
     t(segment.key, { count: segment.count })
   )
   return joinSegments([
+    batch.isRemoving(view.pluginId)
+      ? t('bootstrap.misc.pluginRemoval')
+      : !view.fault && view.enabled !== (view.state === 'enabled')
+        ? t('bootstrap.misc.pluginPending')
+        : null,
     view.description,
     ...usage,
     view.drift ? t(`core.plugins.drift.${view.drift}`) : null,
@@ -88,9 +93,12 @@ const progressDetail = computed(() => {
         <span v-if="progressDetail" class="installed-card-sub" :title="progressDetail">{{
           progressDetail
         }}</span>
-        <span v-else-if="view.error" class="installed-card-error" :title="view.error">{{
-          view.error
-        }}</span>
+        <span
+          v-else-if="view.error && !batch.isRemoving(view.pluginId)"
+          class="installed-card-error"
+          :title="view.error"
+          >{{ view.error }}</span
+        >
         <span v-else-if="summaryText" class="installed-card-sub" :title="summaryText">{{
           summaryText
         }}</span>

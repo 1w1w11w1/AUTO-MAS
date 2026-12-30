@@ -30,7 +30,7 @@ const preflight = computed(() => props.batch && isPreviewFailure(props.report))
 const showMessage = computed(
   () =>
     props.report.code === 'INSUFFICIENT_DISK_SPACE' ||
-    ['used', 'changed', 'missing', 'lifecycle', 'other', 'protected'].includes(kind.value) ||
+    ['changed', 'missing', 'lifecycle', 'other', 'protected'].includes(kind.value) ||
     (kind.value === 'linked' && !props.report.diagnostics?.references.length)
 )
 const queryDetails = computed(() => {

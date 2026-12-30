@@ -33,7 +33,7 @@ from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
 from app.utils import get_logger
 
-from ..errors import ConfigAggregateError, DeletedNodeError
+from ..errors import ConfigAggregateError, ConfigFieldTypeError, DeletedNodeError
 from ..fields import (
     DeclarativeBlock,
     HostBlock,
@@ -57,6 +57,7 @@ from ..fields import (
 from ..fields.encrypted import EncryptedValue
 from ..fields.hints import (
     ComponentHint,
+    LegacyMarker,
     OptionHint,
     OptionValue,
     TriggerUiState,
@@ -80,6 +81,7 @@ from ..task_fields import (
     _under_task_writes,
 )
 from .collection import ConfigCollection
+from .edits import update_fields
 from .group import ConfigGroup, ConfigTableColumn
 from .manager import TransactionContext, config_manager
 from .node import ConfigNode, ExportContext, NodeState, _ActivationState
@@ -101,7 +103,7 @@ class _RefReceiver:
 
     async def __call__(self, sender: object, event: object) -> None:
         kind = getattr(event, "kind", None)
-        if kind not in ("remove", "reload_type", "replace_type"):
+        if kind not in ("remove", "replace_type"):
             return
         entry = self.__self__
         group = entry.effective.__dict__.get(self._group)
@@ -114,10 +116,7 @@ class _RefReceiver:
             uid = UUID(text)
         except ValueError:
             return
-        if kind == "reload_type":
-            if uid not in (getattr(event, "reloaded_uids", None) or ()):
-                return
-        elif str(uid) != str(getattr(event, "uid", "")):
+        if str(uid) != str(getattr(event, "uid", "")):
             return
         if kind != "remove" and self._spec.normalize(uid) == uid:
             return
@@ -638,6 +637,81 @@ class ConfigEntry(ConfigNode):
         """默认不把未说明用途的字符串化文档作为任务结果。"""
         return False
 
+    def _prepare_batch(self, queue: list[StagedOp]) -> list[StagedOp]:
+        """同一次普通编辑只提交最终输入，避免前几个字段已发布、后续字段才报错。"""
+        if (
+            len(queue) < 2
+            or self.activation_state != NodeState.ACTIVE
+            or self.root._file_edits is None
+            or _under_task_writes(self)
+        ):
+            return super()._prepare_batch(queue)
+        patch: dict[str, dict[str, Any]] = {}
+        for op in queue:
+            if op.kind == StageKind.FIELD_SET:
+                assert op.group is not None and op.field is not None
+                patch.setdefault(op.group, {})[op.field] = op.value
+            else:
+                assert op.kind == StageKind.FIELD_PATCH and op.payload is not None
+                for name, fields in op.payload.items():
+                    patch.setdefault(name, {}).update(fields)
+        return [StagedOp(kind=StageKind.FIELD_PATCH, payload=patch)]
+
+    def _write_fields(self, patch: dict[str, Any]) -> None:
+        """只编码本次获准字段。变更与模型在同一事务中发布。"""
+        encoded = {}
+        for group, fields in patch.items():
+            if group == "ui" or not fields:
+                continue
+            values = self.effective.__dict__[group].model_dump(
+                mode="json",
+                context=ExportContext(audience="persist"),
+                include=set(fields),
+            )
+            # 自定义序列化器可能忽略 include，写入范围仍由本次输入决定。
+            if values.keys() - fields.keys():
+                raise ValueError(f"{group} 序列化返回了未提交的字段")
+            if values:
+                encoded[group] = values
+        if encoded:
+            self._stage_edit(update_fields(encoded))
+
+    def _validate_patch(
+        self, patch: dict[str, Any], kind: StageKind
+    ) -> list[tuple[str, str, Any, Any]]:
+        target = self.effective
+        changes = []
+        for group_name, fields in patch.items():
+            group = target.__dict__[group_name]
+            for field_name, value in fields.items():
+                changes.append(
+                    (group_name, field_name, group.__dict__.get(field_name), value)
+                )
+                if kind == StageKind.FIELD_PATCH:
+                    object.__setattr__(group, field_name, value)
+        errors: list[Exception] = []
+        for group_name, field_name, _, value in changes:
+            group = target.__dict__[group_name]
+            try:
+                if self._is_workspace and type(group)._has_custom_validators():
+                    group._validate_single_write(field_name, value, self)
+                else:
+                    group.__pydantic_validator__.validate_assignment(
+                        group, field_name, value, context={"entry": self}
+                    )
+            except ValidationError as exc:
+                errors.append(
+                    ConfigAggregateError([exc], field_path=(group_name, field_name))
+                )
+        if errors:
+            raise ConfigAggregateError(errors)
+        if (
+            kind == StageKind.FIELD_PATCH
+            and self.activation_state != NodeState.INITIALIZING
+        ):
+            self.validate_update({name: {} for name in patch})
+        return changes
+
     async def _commit_op(self, op: StagedOp) -> None:
         if op.kind == StageKind.FIELD_SET:
             assert op.group is not None and op.field is not None
@@ -651,49 +725,49 @@ class ConfigEntry(ConfigNode):
         task_write = not use_init and _under_task_writes(self)
         if task_write:
             _require_task_result_entry(self)
-        # 捕获拒绝后，父事务也不能意外发布已经修改的工作副本。
-        async with config_manager.transaction(new_boundary=task_write):
+        track_fields = not use_init and self.root._file_edits is not None
+        # 普通配置编辑先在独立候选上联合校验，不开启写事务、不发布信号。
+        # 初始化与自动任务保留各自的上下文及权限核对。
+        preview = None
+        if track_fields and not task_write:
+            preview = self._make_workspace_shell(self.effective)
+            for name in self._cfg_group_fields:
+                object.__setattr__(preview.__dict__[name], "_entry", preview)
+            changes = preview._validate_patch(patch, op.kind)
+
+        async with config_manager.transaction(
+            new_boundary=task_write or preview is not None
+        ):
             self._build_workspace()
             before = _capture_task_values(self) if task_write else None
-            changes = []
-            # 编辑器补丁已冷校验。先在私有工作区铺齐候选值，避免热校验和
-            # 信号读到新开始时间与旧结束时间的组合。普通单字段赋值仍直接校验。
-            for group_name, fields in patch.items():
-                group = self.effective.__dict__[group_name]
-                for field_name, value in fields.items():
-                    changes.append(
-                        (group_name, field_name, group.__dict__.get(field_name), value)
+            if preview is None:
+                changes = self._validate_patch(patch, op.kind)
+            else:
+                for group_name, field_name, _, _ in changes:
+                    value = preview.__dict__[group_name].__dict__[field_name]
+                    object.__setattr__(
+                        self.effective.__dict__[group_name], field_name, value
                     )
-                    if op.kind == StageKind.FIELD_PATCH:
-                        object.__setattr__(group, field_name, value)
-            errors: list[Exception] = []
-            for group_name, field_name, _, value in changes:
-                group = self.effective.__dict__[group_name]
-                try:
-                    group.__pydantic_validator__.validate_assignment(
-                        group, field_name, value, context={"entry": self}
-                    )
-                except ValidationError as exc:
-                    errors.append(
-                        ConfigAggregateError([exc], field_path=(group_name, field_name))
-                    )
-            if errors:
-                raise ConfigAggregateError(errors)
-            if op.kind == StageKind.FIELD_PATCH and not use_init:
-                # 实际写入范围已按权限过滤，异步准备期间关联值也可能已变化。
-                # 在当前事务的工作副本上校验最终组合，校验失败不得发出联动信号。
-                self.validate_update({name: {} for name in patch})
-            if before is None:
+            if not task_write:
                 signals = [(group, name, old) for group, name, old, _ in changes]
             else:
+                assert before is not None
                 actual = _checked_task_changes(self, before)
                 if _in_temporary_binding():
                     # 设备仅装配本次内存视图。保留校验但不触发可写结果的业务信号。
                     return
+                if track_fields and any(
+                    name not in patch.get(group, {}) for group, name in actual
+                ):
+                    raise ValueError(
+                        "校验器禁止隐式修改其它任务结果，请在事务中显式赋值"
+                    )
                 # 先保持显式操作的顺序，再报告热校验推导出的其它结果。
                 order = dict.fromkeys((group, name) for group, name, _, _ in changes)
                 order.update(dict.fromkeys(actual))
                 signals = [(g, n, actual[g, n]) for g, n in order if (g, n) in actual]
+            if track_fields:
+                self._write_fields(patch)
             for group_name, field_name, old in signals:
                 new = self.effective.__dict__[group_name].__dict__.get(field_name)
                 changed = not _same_task_value(old, new) if task_write else old != new
@@ -898,6 +972,8 @@ class ConfigEntry(ConfigNode):
     async def _activate_from_payload(
         self, payload: dict[str, Any], *, regenerate_uuids: bool = False
     ) -> None:
+        self._file_key = self.uid
+        original = payload
         payload = omit_masked_placeholders(
             type(self), migrate_legacy_fields(type(self), payload or {})
         )
@@ -919,11 +995,20 @@ class ConfigEntry(ConfigNode):
             col = cast(ConfigCollection[ConfigNode], self.__dict__[cname])
             if col.activation_state != NodeState.INACTIVE:
                 continue
+            col._file_key = cname
+            if cname not in original and cname in payload:
+                # 纯改名仍写旧键。含结构转换的集合只能由显式迁移接管。
+                for marker in type(self).model_fields[cname].metadata:
+                    if (
+                        isinstance(marker, LegacyMarker)
+                        and not marker.group
+                        and marker.name in original
+                    ):
+                        col._file_key = marker.name if marker.convert is None else None
+                        break
             nested = payload.get(cname)
             if nested is not None and not isinstance(nested, dict):
-                errors.append(
-                    TypeError(f"{cname} 须为 dict，收到 {type(nested).__name__}")
-                )
+                errors.append(ConfigFieldTypeError(cname, nested))
                 continue
             if nested is not None:
                 col._pending_payload = nested
@@ -946,7 +1031,7 @@ class ConfigEntry(ConfigNode):
                 # 目标集合必须已登记（未登记 → LookupError）
                 target = config_manager.get_collection(spec.target)
                 receiver = _RefReceiver(self, group_name, field_name, spec)
-                for kind in ("remove", "reload_type", "replace_type"):
+                for kind in ("remove", "replace_type"):
                     type(target)._connect_impl(
                         receiver,
                         phase="runtime",
@@ -991,9 +1076,7 @@ class ConfigEntry(ConfigNode):
             group = cast(ConfigGroup, self.__dict__[gname])
             group_values = payload.get(gname)
             if group_values is not None and not isinstance(group_values, dict):
-                error = TypeError(
-                    f"{gname} 须为 dict，收到 {type(group_values).__name__}"
-                )
+                error = ConfigFieldTypeError(gname, group_values)
                 if fail_fast:
                     raise error
                 errors.append(error)

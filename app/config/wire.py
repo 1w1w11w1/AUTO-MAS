@@ -219,6 +219,13 @@ def config_group_contract(
     )
 
 
+def validated_patch[T: ConfigEntry](entry: T, data: object) -> T:
+    """宿主和插件共同使用的严格局部输入，只保留显式提交的字段。"""
+    contract = config_contract(type(entry), mode="input", extra="forbid")
+    fields = contract.model_validate(data).model_dump(exclude_unset=True)
+    return entry.validate_update(fields)
+
+
 def config_contract(
     entry_type: type[ConfigEntry],
     *,

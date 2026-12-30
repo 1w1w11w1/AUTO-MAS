@@ -278,9 +278,11 @@ async def lifecycle_triggers(cascade_plugins, monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["disable", "reload", "unload", "uninstall"])
+@pytest.mark.parametrize(
+    "action", ["disable", "unload", "batch_reload", "batch_unload"]
+)
 async def test_busy_lifecycle_leaves_running_work_and_service_available(
-    lifecycle_triggers, action
+    lifecycle_triggers, action, monkeypatch
 ):
     """其他生命周期占用互斥期间，被拒绝的操作不能取消业务触发器或关闭服务准入。"""
     manager, record, work, dispatcher, background = lifecycle_triggers
@@ -289,8 +291,23 @@ async def test_busy_lifecycle_leaves_running_work_and_service_available(
     )
     await work._started.wait()
     async with manager._hold():
-        with pytest.raises(PluginBusyError):
-            await getattr(manager, action)(record)
+        if action.startswith("batch_"):
+            # 升级和卸载已改走 Runtime 交接，预检被拒绝也不能干扰当前实例。
+            import app.core
+            from app.core.plugin.batch_lifecycle import run_batch
+
+            monkeypatch.setattr(app.core, "Plugin", manager)
+            plan = {
+                "operationId": "01K9T1B000A1B2C3D4E5F6G7H8",
+                "items": [
+                    {"action": action.removeprefix("batch_"), "name": "lifecycle_probe"}
+                ],
+            }
+            with pytest.raises(ValueError, match="插件正在变更"):
+                await run_batch(plan, execute=False)
+        else:
+            with pytest.raises(PluginBusyError):
+                await getattr(manager, action)(record)
         assert background.public_result(operation).state == "running"
         assert record.info.state == PluginState.ENABLED
         assert await manager.services.require("lifecycle_probe")() is record._plugin

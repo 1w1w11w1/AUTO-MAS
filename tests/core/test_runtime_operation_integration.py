@@ -294,14 +294,11 @@ assert ShutdownCoordinator.exit_reason == "update_restart"
                                 "unloadHook": None,
                             }
                         ]
+                        assert not (root / "hooks").exists()
+                        assert dedicated.read_bytes() == b"before: 1\n"
                         assert (
-                            root / "hooks"
-                        ).read_text() == "pre_unload,disable,unload"
-                        assert not dedicated.exists()
-                        assert (
-                            b"handoff_probe"
-                            not in (root / "config/plugin_registry.yaml").read_bytes()
-                        )
+                            root / "config/plugin_registry.yaml"
+                        ).read_bytes() == original
                 if late_write:
                     client.post("/test/last-write").raise_for_status()
                 closed = client.post(
@@ -356,7 +353,7 @@ assert ShutdownCoordinator.exit_reason == "update_restart"
         assert not (root / "history/final.png").exists()
         assert dedicated.read_bytes() == b"before: 1\n"
         assert (root / "config/plugin_registry.yaml").read_bytes() == original
-        assert (root / "hooks").read_text() == "pre_unload,disable,unload"
+        assert not (root / "hooks").exists()
         late_write = False
     registry = root / "config/plugin_registry.yaml"
     registry.write_text("plugins: []")

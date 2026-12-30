@@ -60,7 +60,7 @@
     >
       <a-layout-content class="content-area" data-mas-popup-scope>
         <a-alert
-          v-if="languageResources.error"
+          v-if="languageResources.ready && languageResources.error"
           type="warning"
           show-icon
           :message="t('bootstrap.i18n.failed')"
@@ -74,7 +74,8 @@
         </a-alert>
         <!-- 独立承载 RouterView，防止外部直接向 .content-area 追加节点污染路由切换锚点。 -->
         <div class="router-view-host">
-          <router-view v-slot="{ Component, route: currentRoute }">
+          <slot v-if="$slots.default" />
+          <router-view v-else v-slot="{ Component, route: currentRoute }">
             <keep-alive :include="['SchedulerPage']">
               <component
                 :is="Component"
@@ -108,6 +109,7 @@ import {
   UnorderedListOutlined,
   ToolOutlined,
 } from '@ant-design/icons-vue'
+import { message } from 'ant-design-vue'
 import { computed, watch } from 'vue'
 import type { Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -151,18 +153,30 @@ const icon =
 const isDevelopment = import.meta.env.DEV && isDev
 
 const mainMenuItems = computed(() => /* 按当前语言生成脚本、计划和调度的主导航项。 */ [
-  { key: '/home', label: t('core.comp.home'), icon: icon('home', HomeOutlined) },
-  { key: '/scripts', label: t('core.comp.scripts'), icon: icon('scripts', FileTextOutlined) },
-  { key: '/plans', label: t('core.comp.plans'), icon: icon('plans', CalendarOutlined) },
+  { key: '/home', label: t('bootstrap.navigation.comp_home'), icon: icon('home', HomeOutlined) },
+  {
+    key: '/scripts',
+    label: t('bootstrap.navigation.comp_scripts'),
+    icon: icon('scripts', FileTextOutlined),
+  },
+  {
+    key: '/plans',
+    label: t('bootstrap.navigation.comp_plans'),
+    icon: icon('plans', CalendarOutlined),
+  },
   {
     key: '/games',
-    label: t('core.games.title'),
+    label: t('bootstrap.navigation.games_title'),
     icon: icon('emulators', DatabaseOutlined),
   },
-  { key: '/queue', label: t('core.comp.queue'), icon: icon('queue', UnorderedListOutlined) },
+  {
+    key: '/queue',
+    label: t('bootstrap.navigation.comp_queue'),
+    icon: icon('queue', UnorderedListOutlined),
+  },
   {
     key: '/scheduler',
-    label: t('core.comp.scheduler'),
+    label: t('bootstrap.navigation.comp_scheduler'),
     icon: icon('scheduler', ControlOutlined),
   },
 ])
@@ -171,20 +185,24 @@ const mainMenuItems = computed(() => /* 按当前语言生成脚本、计划和�
 const devMenuItems = computed(() => [
   {
     key: '/TestRouter',
-    label: t('core.comp.testRoute'),
+    label: t('bootstrap.navigation.comp_testRoute'),
     icon: icon('testRouter', SettingOutlined),
   },
-  { key: '/OCRdev', label: t('core.comp.ocrTest'), icon: icon('ocrDev', SettingOutlined) },
+  {
+    key: '/OCRdev',
+    label: t('bootstrap.navigation.comp_ocrTest'),
+    icon: icon('ocrDev', SettingOutlined),
+  },
   {
     key: '/OverlayMaskDev',
-    label: t('core.comp.overlayEasterEggTest'),
+    label: t('bootstrap.navigation.comp_overlayEasterEggTest'),
     icon: icon('overlayMaskDev', SettingOutlined),
   },
   ...(isDevelopment
     ? [
         {
           key: '/update-download-dev',
-          label: t('core.comp.updateDownloadTest'),
+          label: t('bootstrap.navigation.comp_updateDownloadTest'),
           icon: icon('updateDownloadDev', BugOutlined),
         },
       ]
@@ -192,11 +210,31 @@ const devMenuItems = computed(() => [
 ])
 
 const bottomMenuItems = computed(() => [
-  { key: '/tools', label: t('core.tools.title'), icon: icon('tools', ToolOutlined) },
-  { key: '/history', label: t('core.comp.history'), icon: icon('history', HistoryOutlined) },
-  { key: '/theme-store', label: t('core.comp.themeStore'), icon: icon('themeStore', SkinOutlined) },
-  { key: '/plugins', label: t('core.plugins.title'), icon: icon('plugins', ControlOutlined) },
-  { key: '/settings', label: t('core.comp.settings'), icon: icon('settings', SettingOutlined) },
+  {
+    key: '/tools',
+    label: t('bootstrap.navigation.tools_title'),
+    icon: icon('tools', ToolOutlined),
+  },
+  {
+    key: '/history',
+    label: t('bootstrap.navigation.comp_history'),
+    icon: icon('history', HistoryOutlined),
+  },
+  {
+    key: '/theme-store',
+    label: t('bootstrap.navigation.comp_themeStore'),
+    icon: icon('themeStore', SkinOutlined),
+  },
+  {
+    key: '/plugins',
+    label: t('bootstrap.navigation.plugins_title'),
+    icon: icon('plugins', ControlOutlined),
+  },
+  {
+    key: '/settings',
+    label: t('bootstrap.navigation.comp_settings'),
+    icon: icon('settings', SettingOutlined),
+  },
 ])
 
 type MenuEntry = NonNullable<MenuProps['items']>[number]
@@ -241,6 +279,11 @@ const selectedKeys = computed(() => {
 const onMenuClick: MenuProps['onClick'] = info => {
   const target = String(info.key)
 
+  if (!languageResources.ready || route.name === 'Initialization') {
+    message.info(t('bootstrap.init.backend.notRunning'))
+    return
+  }
+
   // 检查路由是否被锁定
   if (isRouteLocked.value) {
     // 如果路由被锁定，触发回调而不进行路由跳转
@@ -258,7 +301,7 @@ const onMenuClick: MenuProps['onClick'] = info => {
       path: '/update-download-dev',
       name: 'UpdateDownloadDev',
       component: () => import('@/modules/devtools/UpdateDownloadDev.vue'),
-      meta: { title: t('core.comp.updateDownloadTest'), skipGuard: true },
+      meta: { title: t('bootstrap.navigation.comp_updateDownloadTest'), skipGuard: true },
     })
   }
 

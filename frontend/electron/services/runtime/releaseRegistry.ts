@@ -208,9 +208,11 @@ export async function installedSnapshot(
     if (err.code !== 'ENOENT') throw err
     return undefined
   }
+  // 旧版首次接管只读发行元数据。标记随候选环境换入，回退时随环境一同还原。
+  // 当前解释器优先，残留旧包不能覆盖已换入的版本。
   const paths = [site]
   if ((await readFile(managed).catch(missing)) === undefined)
-    paths.unshift(join(dataRoot, 'plugins/pypi/site-packages'))
+    paths.push(join(dataRoot, 'plugins/pypi/site-packages'))
   for (const path of paths) {
     const entries = await readdir(path, { withFileTypes: true }).catch(missing)
     const metadata = await Promise.all(

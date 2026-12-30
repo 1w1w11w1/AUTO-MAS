@@ -85,7 +85,6 @@ def test_extra_wheel_enables_declared_plugin_and_checks_batch(tmp_path):
     }
     env["AUTO_MAS_ENV"] = "development"
     env["AUTO_MAS_E2E_EXTRA_WHEELS"] = str(wheel)
-    env["UV_OVERRIDE"] = (data / "plugins/pypi/e2e-wheel-requirements.txt").as_uri()
     result = subprocess.run(
         [
             sys.executable,
@@ -115,6 +114,6 @@ def test_extra_wheel_enables_declared_plugin_and_checks_batch(tmp_path):
     assert record["package_name"] == "e2e-probe-adapter"
     assert record["version"] == "1.0.0"
     manifest = json.loads(
-        (data / "plugins/pypi/e2e-wheel-manifest.json").read_text(encoding="utf-8")
+        (data / "e2e-fixtures/e2e-wheel-manifest.json").read_text(encoding="utf-8")
     )
     assert manifest == manifest_reader(sources)

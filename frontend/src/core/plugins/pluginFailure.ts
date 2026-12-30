@@ -46,8 +46,6 @@ export function failureKind(report: PluginConflictReport) {
       return 'swap'
     case 'UV_CHECKSUM_MISMATCH':
       return 'verify'
-    case 'UNINSTALL_CONFIG_IN_USE':
-      return 'used'
     case 'UNINSTALL_SELECTION_CHANGED':
     case 'CATALOG_SELECTION_CHANGED':
     case 'BASELINE_CHANGED':

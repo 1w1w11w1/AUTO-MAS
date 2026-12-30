@@ -19,11 +19,7 @@
      plugins\m9a_adapter          → AUTO-MAS-M9A-Adapter 仓库根
      plugins\mss_adapter          → AUTO-MAS-MSS-Adapter 仓库根
 2. 写一份 uv.toml（默认放在 wheel 目录里），[pip] find-links 指向库的 wheel 目录。
-   起后端时用环境变量 UV_CONFIG_FILE 指向它：宿主解析插件依赖时命令行自带 --find-links，
-   UV_FIND_LINKS 会被盖掉，只有 UV_CONFIG_FILE 里的 find-links 会和命令行的合并。
-   三块库（auto-mas-maafw-interface、auto-mas-maafw-native、auto-mas-maafw-adapter-kit）
-   由此从 wheel 装进 plugins\pypi\site-packages。库的版本号和 PyPI 上已发的相同时，
-   uv 可能拿 PyPI 那份，装好后请核对 plugins\pypi\site-packages 中的实际包来源。
+   用开发解释器准备依赖时指定 UV_CONFIG_FILE。启动后端只加载现有依赖，不安装 wheel。
 
 脚本可以重复执行：联接已指向同一目录就跳过，指向别处就只换联接（不碰目标目录），
 plugins\ 下同名的是普通目录或文件时报错退出、不做任何改动。uv.toml 内容没变就不重写。
@@ -56,8 +52,7 @@ auto_mas_maafw_native-*.whl 和 auto_mas_maafw_adapter_kit-*.whl。打法：
 生成的 uv.toml 路径，默认 <WheelDir>\uv.toml（放在树外，不进版本库）。
 
 .PARAMETER RefreshLibraries
-库重新打过 wheel（版本号没变）时加上：删掉 plugins\pypi\environment.json，
-并清掉 uv 缓存里的三块库，下次起后端会重新解析、重装。插件源码改了不用加。
+仅清理三块库的 uv 缓存。重建 wheel 后需通过开发环境工具重新安装依赖。
 
 .PARAMETER Unlink
 只拆掉本脚本建的六个联接（只删联接本身，不碰目标目录），不写 uv.toml。
@@ -251,11 +246,6 @@ if (-not (Test-Path -LiteralPath $UvConfig -PathType Leaf) -or [IO.File]::ReadAl
 }
 
 if ($RefreshLibraries) {
-    $environmentMarker = Join-Path $pluginsRoot "pypi\environment.json"
-    if (Test-Path -LiteralPath $environmentMarker -PathType Leaf) {
-        Remove-Item -LiteralPath $environmentMarker
-        Write-Host "已删 plugins\pypi\environment.json，下次启动重新准备插件依赖"
-    }
     if ($uvExe -and (Test-Path -LiteralPath $uvExe -PathType Leaf)) {
         & $uvExe cache clean @libraryPackages
         if ($LASTEXITCODE -ne 0) {
@@ -267,9 +257,10 @@ if ($RefreshLibraries) {
 }
 
 Write-Host ""
-Write-Host "接好了。从树根起后端："
+Write-Host "源码已挂载。首次运行或依赖变化时，请先用开发解释器准备本地库："
 Write-Host "  Set-Location '$treeRoot'"
 Write-Host "  `$env:AUTO_MAS_ENV = 'dev'"
 Write-Host "  `$env:AUTO_MAS_UV_EXE = '$uvExe'"
 Write-Host "  `$env:UV_CONFIG_FILE = '$UvConfig'"
+Write-Host "  & '$uvExe' pip install --python .\.venv\Scripts\python.exe --no-index $($libraryPackages -join ' ')"
 Write-Host "  & .\.venv\Scripts\python.exe main.py"

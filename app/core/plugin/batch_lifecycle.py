@@ -16,69 +16,14 @@ from app.core.operation_backup import (
     batch_digest,
     checkpoint_databases,
 )
-from app.core.operation_restore import _active_path, _record, check_location, hexdigest
-from app.plugin.types import LifecycleContext, PluginCodeDrift, PluginState
+from app.core.operation_restore import _active_path, _record, check_location
+from app.plugin.types import PluginCodeDrift, PluginState
 from app.utils.common.log_flow.session import LogFlowSession
 
 
 def fingerprint(value: object) -> str:
     wire = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(wire.encode()).hexdigest()
-
-
-def _dedicated_file(record: Any) -> Path:
-    from app.core import Config
-    from app.plugin.types import PLUGIN_ID_PATTERN
-
-    name = record.info.plugin_name
-    if not PLUGIN_ID_PATTERN.fullmatch(name):
-        raise ValueError("无效的插件配置路径")
-    path = Config.config_path / "plugins" / f"{name}.yaml"
-    check_location(path)
-    if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
-        raise ValueError(f"{name} 配置文件归属不明")
-    return path
-
-
-def _authorized_entries(record: Any) -> list[dict[str, str]]:
-    from app.core import Config
-    from app.plugin.types import restricted_plugin_names
-
-    info = record.info
-    if (
-        info.is_core
-        or info.is_local
-        or info.source != "installed"
-        or info.plugin_name in restricted_plugin_names()
-        or info.code_drift == PluginCodeDrift.PACKAGE_REMOVED
-        or record._vis_uninstall() != UiVisibility.SHOW
-    ):
-        raise ValueError(f"{info.plugin_name} 不允许卸载，请核对保护状态和环境")
-    result = []
-    for kind, group in (
-        ("script", Config.ScriptConfig),
-        ("plan", Config.PlanConfig),
-        ("game", Config.GameConfig),
-        ("tool", Config.ToolConfig),
-    ):
-        for item in group.values():
-            if type(item).__name__ != info.config_types.get(kind):
-                continue
-            if kind in ("script", "plan") or not record._plugin:
-                raise ValueError(f"{info.plugin_name} 存在不可删除的配置引用")
-            result.append(
-                {
-                    "type": kind,
-                    "uid": str(item.uid),
-                    "digest": fingerprint(item.model_dump(mode="json")),
-                }
-            )
-    file = _dedicated_file(record)
-    if file.exists():
-        result.append(
-            {"type": "config", "uid": str(record.uid), "digest": hexdigest(file)}
-        )
-    return result
 
 
 def plan_batch(
@@ -153,14 +98,17 @@ def plan_batch(
         visiting.add(name)
         record = registry.by_name(name)
         action = roots.get(name, "cascade")
-        if record and action not in ("restore", "install"):
+        if record and action not in ("restore", "install", "unload"):
             for child in Plugin._downstream(record):
                 if (
                     child.info.state == PluginState.ENABLED
                     or child.info.plugin_name in roots
                 ):
                     visit(child.info.plugin_name)
-        data = _authorized_entries(record) if action == "unload" else []
+        if action == "unload":
+            record.check_removable()
+            if record._vis_uninstall() != UiVisibility.SHOW:
+                raise ValueError(f"{name} 当前不允许卸载")
         items.append(
             {
                 "name": name,
@@ -170,7 +118,7 @@ def plan_batch(
                 "enabled": record.info.enabled if record else False,
                 "state": record.info.state.value if record else None,
                 "version": record.info.version if record else None,
-                "cleanup": data,
+                "cleanup": [],
             }
         )
         visiting.remove(name)
@@ -241,56 +189,6 @@ def finalize_batch(root: Path) -> None:
     if not value["postDigest"]:
         raise ValueError("退出前数据库尚未停写")
     _save(receipt, value)
-
-
-async def _execute_item(record: Any, action: str, operation_id: str) -> None:
-    from app.core import Config, Plugin
-
-    if action == "unload":
-        from app.core.i18n import PluginResources
-
-        name = record.info.plugin_name
-        path = _dedicated_file(record)
-        await Plugin.unload(
-            record,
-            held=True,
-            ctx=LifecycleContext.UNLOAD,
-            remove_record=False,
-            planned=True,
-        )
-        check_location(path)
-        path.unlink(missing_ok=True)
-        Config.plugin_registry.remove(record.uid)
-        await Config.plugin_registry.commit()
-        await PluginResources.remove_package(name)
-        return
-    if record.info.state != PluginState.ENABLED:
-        return
-    ctx = (
-        LifecycleContext.RELOAD
-        if action == "reload"
-        else LifecycleContext.RELOAD_CASCADE
-    )
-    record.info.lifecycle_context = ctx
-    if action == "reload":
-        record.info.state = PluginState.RELOADING
-        await record.commit()
-        try:
-            await record._plugin.on_reload()
-        except Exception as exc:
-            await Plugin._fail_branch(
-                record,
-                fault=PluginState.FAULT_RUNTIME,
-                during=PluginState.RELOADING,
-                exc=exc,
-                plugin=record._plugin,
-            )
-            raise
-    await Plugin.disable(record, held=True, ctx=ctx)
-    record.info.pending_context = {"operation_id": operation_id, "context": ctx.value}
-    record.info.lifecycle_context = LifecycleContext.IDLE
-    record.info.state = PluginState.DISABLED
-    await record.commit()
 
 
 class BatchFlushError(RuntimeError):
@@ -533,26 +431,10 @@ async def run_batch(
                     }
                     _save(receipt, result)
                     try:
-                        for record, item, status in zip(
-                            records, work, result["items"], strict=True
-                        ):
-                            status["status"] = "checking"
-                            if record._plugin is not None:
-                                with Plugin.cleanup_services(record):
-                                    if item["action"] == "unload":
-                                        await record._plugin.pre_unload()
-                                    elif item["action"] == "reload":
-                                        await record._plugin.pre_reload()
-                            status["status"] = "pending"
-                        for record, item, status in zip(
-                            records, work, result["items"], strict=True
-                        ):
-                            status["status"] = "started"
-                            _save(receipt, result)
-                            with Plugin.cleanup_services(record):
-                                await _execute_item(record, item["action"], op)
+                        # 交接前已完成任务锁预检、调用排空与配置落盘；不执行进程内热重载或拆卸，
+                        # 变更由 Runtime 在新环境重启时统一生效。
+                        for status in result["items"]:
                             status["status"] = "done"
-                            _save(receipt, result)
                         await config_manager.flush()
                         result["success"] = True
                     except Exception as exc:

@@ -37,7 +37,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const router = useRouter()
-const { data, installation, lock } = usePluginCenter()
+const { batch, data, installation, lock } = usePluginCenter()
 
 const diagnosticsOpen = ref(false)
 watch(
@@ -111,6 +111,7 @@ const uninstallEditable = computed(
 const canUpgrade = computed(
   () =>
     marketEntry.value !== null &&
+    !batch.isRemoving(installedView.value?.pluginId) &&
     marketEntry.value.updateAvailable &&
     actionVisible(marketEntry.value, 'install')
 )
@@ -258,12 +259,18 @@ const handleInstall = () => {
       <div class="drawer-footer">
         <a-button
           v-if="canUninstall"
-          danger
+          :danger="!batch.isRemoving(installedView?.pluginId)"
           type="text"
           :loading="runningAction === 'uninstall'"
           :disabled="busy || !uninstallEditable"
           @click="handleUninstall"
-          >{{ t('core.plugins.uninstall') }}</a-button
+          >{{
+            t(
+              batch.isRemoving(installedView?.pluginId)
+                ? 'bootstrap.misc.cancelRemoval'
+                : 'core.plugins.uninstall'
+            )
+          }}</a-button
         >
         <span v-else />
 

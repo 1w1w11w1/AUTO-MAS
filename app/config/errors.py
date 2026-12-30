@@ -20,6 +20,14 @@ class ReportableError(Exception):
         self.payload = payload or {}
 
 
+class ConfigFieldTypeError(TypeError):
+    """只记录框架声明的字段名和类型，不携带配置值。"""
+
+    def __init__(self, field: str, value: object):
+        super().__init__(f"{field} 须为 dict，收到 {type(value).__name__}")
+        self.field = field
+
+
 class ConfigError(Exception):
     """配置框架基类异常。"""
 
@@ -34,6 +42,10 @@ class DeletedNodeError(ConfigError):
 
 class ConfigRemoveRejected(ConfigError):
     """Collection 成员删除被 ``remove_guard`` 拒绝。"""
+
+
+class ConfigFileConflict(ConfigError):
+    """磁盘内容与本次编辑使用的文档基线不符。"""
 
 
 class ConfigPersistenceError(ConfigError):

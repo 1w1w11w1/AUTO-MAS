@@ -4,20 +4,13 @@ import { getApiErrorMessage } from '@/core/api/apiError'
 import { translate as t } from '@/core/i18n'
 import { ref } from 'vue'
 import { message } from 'ant-design-vue'
-import {
-  type ScriptUpdateIn,
-  type ScriptGetOut,
-  type ScriptCreateIn,
-  type ScriptReorderIn,
-  Service,
-} from '@/api'
+import { type ScriptUpdateIn, type ScriptGetOut, type ScriptCreateIn, Service } from '@/api'
 import type { ScriptDetail, ScriptType } from '@/core/scripts/script'
 import { fetchPluginScriptTypes } from '@/core/plugins/usePluginScriptTypes'
 import { useAudioPlayer } from '@/core/services/useAudioPlayer'
 import { maafwScriptTypeByConfigType } from '@/core/scripts/maafwFamily'
 import {
   analyticsConfigSection,
-  analyticsCountBucket,
   beginAnalyticsOperation,
   getAnalyticsScriptType,
   rememberAnalyticsScriptType,
@@ -289,44 +282,6 @@ export function useScriptApi() {
     }
   }
 
-  // 重新排序脚本
-  const reorderScript = async (scriptIds: string[]): Promise<boolean> => {
-    // loading.value = true // 排序通常不需要全屏loading，或者可以使用局部loading
-    error.value = null
-
-    try {
-      const requestData: ScriptReorderIn = {
-        indexList: scriptIds,
-      }
-
-      const response = await observeFeature(
-        'script_manage_finished',
-        {
-          action: 'reorder',
-          script_type: scriptIds.length > 1 ? 'multi' : getAnalyticsScriptType(scriptIds[0] ?? ''),
-          count_bucket: analyticsCountBucket(scriptIds.length),
-        },
-        () => Service.reorderScriptApiScriptsOrderPost(requestData),
-        apiOutcome
-      )
-
-      if (response.code !== 200) {
-        const errorMsg = response.message || t('core.apiErrors.scriptOrderFailed')
-        throw new Error(errorMsg)
-      }
-
-      scriptListRequest = null
-      return true
-    } catch (err) {
-      const errorMsg = getApiErrorMessage(err, t('core.apiErrors.scriptOrderFailed'))
-      error.value = errorMsg
-      message.error(errorMsg)
-      return false
-    } finally {
-      // loading.value = false
-    }
-  }
-
   return {
     loading,
     error,
@@ -335,6 +290,5 @@ export function useScriptApi() {
     getScript,
     deleteScript,
     updateScript,
-    reorderScript,
   }
 }

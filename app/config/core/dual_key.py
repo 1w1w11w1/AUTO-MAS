@@ -266,19 +266,12 @@ class DualKeyCollection(ConfigCollection[TKeyEntry]):
         super()._stage(op)
 
     async def _commit_op(self, op: StagedOp) -> None:
-        if op.kind in {
-            StageKind.COLLECTION_RELOAD_TYPE,
-            StageKind.COLLECTION_REPLACE_TYPE,
-        }:
+        if op.kind == StageKind.COLLECTION_REPLACE_TYPE:
             assert op.entry_type is not None
             expected = {
                 uid: (entry.info.index, entry.info.tombstone)
                 for uid, entry in self.effective.data.items()
-                if (
-                    uid == op.uid
-                    if op.kind == StageKind.COLLECTION_REPLACE_TYPE
-                    else type(entry).__name__ == op.entry_type.__name__
-                )
+                if uid == op.uid
             }
             async with config_manager.transaction():
                 await super()._commit_op(op)
@@ -316,6 +309,7 @@ class DualKeyCollection(ConfigCollection[TKeyEntry]):
                         raise ValueError("该 index 已绑定其他 UUID")
                     existing._require_write_access()
                     await existing._delete()
+                    self._remove_member(existing.uid)
                     del self.effective.data[existing.uid]
                     self.effective.order = [
                         item
@@ -334,6 +328,8 @@ class DualKeyCollection(ConfigCollection[TKeyEntry]):
                     for item in self.effective.order
                     if self.effective.data[item.uid].info.tombstone
                 ]
+                if self.activation_state == NodeState.ACTIVE:
+                    self._write_order()
             else:
                 entry = self[op.uid]
                 entry._require_write_access()
@@ -346,6 +342,9 @@ class DualKeyCollection(ConfigCollection[TKeyEntry]):
                 ] + [
                     next(item for item in self.effective.order if item.uid == entry.uid)
                 ]
+                # 设备删除后只持久化编号和占位标记，旧私有字段不参与恢复。
+                self._write_member(entry, replace=True)
+                self._write_order()
                 await type(self).send(
                     sender=self,
                     event=CollectionChangeEvent(

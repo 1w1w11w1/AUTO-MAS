@@ -2476,22 +2476,6 @@ def _format_plugins(
     return requirements, plugins_out
 
 
-def _default_legacy_plugin_site(
-    legacy_site: Path | None, host_site_dirs: Sequence[Path]
-) -> Path | None:
-    """按现役解释器的 venv 标记决定是否读取 M5 旧插件目录。"""
-    if legacy_site is None:
-        return None
-    for directory in host_site_dirs:
-        path = directory.absolute()
-        for root in (path, *path.parents):
-            if (root / "pyvenv.cfg").is_file():
-                if (root / "auto-mas-managed-plugins.marker").is_file():
-                    return None
-                break
-    return legacy_site
-
-
 def build_solver_input(
     request: SolverInputRequest,
     *,
@@ -2499,7 +2483,6 @@ def build_solver_input(
     catalog_display: Sequence[CatalogDisplayRecord] = (),
     config_dir: Path | None = None,
     plugins_site_dir: Path | None = None,
-    legacy_plugins_site_dir: Path | None = None,
     repo_root: Path | None = None,
     staged_source_root: Path | None = None,
     target_core_site: Path | None = None,
@@ -2523,10 +2506,6 @@ def build_solver_input(
     catalog_by_id, catalog_by_pkg, affected_by_plugin = _index_catalog(
         resolved.catalog, resolved.bundled_table, installed_records, config_dir
     )
-    if plugins_site_dir is None:
-        plugins_site_dir = _default_legacy_plugin_site(
-            legacy_plugins_site_dir, host_site_dirs
-        )
     site_dirs = tuple(
         dict.fromkeys(
             (
@@ -2671,7 +2650,6 @@ def build_offline_solver_input(
         catalog_display=catalog_display,
         config_dir=config_dir,
         plugins_site_dir=plugins_site_dir,
-        legacy_plugins_site_dir=data_root / "plugins" / "pypi" / "site-packages",
         repo_root=repo_root,
         staged_source_root=staged_source_root,
         target_core_site=target_core_site,

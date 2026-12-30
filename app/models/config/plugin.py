@@ -56,6 +56,8 @@ from app.plugin.types import (
 class PluginConfig(ConfigEntry):
     """插件自有配置根；由注册项持有，API 凭注册项定位，根 UID 独立。"""
 
+    _patch_file: bool = PrivateAttr(default=True)
+
 
 class PluginRecord(ConfigEntry):
     """已安装插件注册表项：元数据 + 状态由 Manager 回写；四 Trigger 仅开闸。
@@ -133,11 +135,6 @@ class PluginRecord(ConfigEntry):
             default=LifecycleContext.IDLE,
             description="生命周期语境（LifecycleContext；Manager 写入，非 Trigger）",
         )
-        pending_context: Annotated[dict[str, str], ui(visibility=UiVisibility.HIDE)] = (
-            Field(
-                default_factory=dict, description="仅同一批次验证启动可消费的重载语境"
-            )
-        )
         enabled: Annotated[bool, ui(visibility=UiVisibility.DISABLE)] = Field(
             default=False, description="是否启用（意图；Manager 回写）"
         )
@@ -212,31 +209,39 @@ class PluginRecord(ConfigEntry):
 
     @trigger_field("info.enable", finish_on_cancel=True)
     async def on_enable(self) -> None:
-        """将启用触发器交给宿主插件管理器，激活当前插件及所需依赖。"""
+        """记录下次启动的启用意愿。"""
         from app.core.plugin import Plugin
 
-        await Plugin.enable(self)
+        await Plugin.set_enabled_on_restart(self, True)
 
     @trigger_field("info.disable", finish_on_cancel=True)
     async def on_disable(self) -> None:
-        """将停用触发器交给宿主插件管理器，协调当前插件及依赖者的停用。"""
+        """记录下次启动的停用意愿，保留本次运行环境。"""
         from app.core.plugin import Plugin
 
-        await Plugin.disable(self)
+        await Plugin.set_enabled_on_restart(self, False)
 
     @trigger_field("info.reload", finish_on_cancel=True)
     async def on_reload(self) -> None:
-        """将重载触发器交给宿主插件管理器，按重载语义重新建立当前插件实例。"""
-        from app.core.plugin import Plugin
+        """旧客户端的重载命令不能再就地替换运行中的实例。"""
+        raise ValueError("插件变更在重启后生效")
 
-        await Plugin.reload(self)
+    def check_removable(self) -> None:
+        from app.plugin.errors import PluginPrecheckError
+
+        info = self.info
+        if (
+            info.is_core
+            or info.is_local
+            or info.source != "installed"
+            or not info.package_name
+            or info.plugin_name in restricted_plugin_names()
+        ):
+            raise PluginPrecheckError("仅可卸载非受保护的已安装插件")
 
     @trigger_field("info.uninstall", finish_on_cancel=True)
     async def on_uninstall(self) -> None:
-        """将卸载触发器交给宿主插件管理器，移除当前插件及其配置。"""
-        from app.core.plugin import Plugin
-
-        await Plugin.uninstall(self)
+        raise ValueError("请在桌面插件中心通过 Runtime 批次卸载")
 
     def _lifecycle_busy(self) -> bool:
         """××中不可开闸。"""
@@ -244,45 +249,30 @@ class PluginRecord(ConfigEntry):
             PluginState.LOADING,
             PluginState.ENABLING,
             PluginState.DISABLING,
-            PluginState.RELOADING,
             PluginState.UNLOADING,
         }
 
     @ui_visibility("info.enable")
     def _vis_enable(self) -> UiVisibility:
-        """仅禁用 / runtime 故障可启用。"""
         info = self.effective.info
-        if info.is_core or self._lifecycle_busy():
+        if (
+            info.is_core
+            or self._lifecycle_busy()
+            or info.state == PluginState.FAULT_LOAD
+        ):
             return UiVisibility.DISABLE
-        if info.state in {PluginState.DISABLED, PluginState.FAULT_RUNTIME}:
-            return UiVisibility.SHOW
-        return UiVisibility.DISABLE
+        return UiVisibility.DISABLE if info.enabled else UiVisibility.SHOW
 
     @ui_visibility("info.disable")
     def _vis_disable(self) -> UiVisibility:
-        """运行中或仍留着启用意图的可停用；核心与过渡态不可。"""
         info = self.effective.info
-        if info.is_core or self._lifecycle_busy():
+        if info.is_core or self._lifecycle_busy() or not info.enabled:
             return UiVisibility.DISABLE
-        if info.state == PluginState.ENABLED or info.enabled:
-            return UiVisibility.SHOW
-        return UiVisibility.DISABLE
+        return UiVisibility.SHOW
 
     @ui_visibility("info.reload")
     def _vis_reload(self) -> UiVisibility:
-        """已加载稳态（含 runtime 故障）可重载；核心 / load 故障 / ××中不可。"""
-        info = self.effective.info
-        if info.is_core or self._lifecycle_busy():
-            return UiVisibility.DISABLE
-        if info.state == PluginState.FAULT_LOAD:
-            return UiVisibility.DISABLE
-        if info.state in {
-            PluginState.ENABLED,
-            PluginState.DISABLED,
-            PluginState.FAULT_RUNTIME,
-        }:
-            return UiVisibility.SHOW
-        return UiVisibility.DISABLE
+        return UiVisibility.HIDE
 
     @ui_visibility("info.uninstall")
     def _vis_uninstall(self) -> UiVisibility:
@@ -548,15 +538,4 @@ class PluginMeta(ConfigEntry):
 
     @trigger_field("info.install", finish_on_cancel=True)
     async def on_install(self) -> None:
-        """执行前复查市场条目的安装权限，再复用预检、安装及升级加载流程。"""
-        from app.core.plugin import Plugin
-        from app.mystery.gate import is_unlocked
-        from app.plugin.errors import PluginPrecheckError
-
-        if self._vis_install() != UiVisibility.SHOW:
-            raise PluginPrecheckError("当前插件不可安装或升级，请刷新市场后重试")
-        # 受控插件与市场可见性同源，绕过市场的直接安装请求同样被拒。
-        if self.effective.info.plugin_name in restricted_plugin_names():
-            if not is_unlocked():
-                raise PluginPrecheckError("该插件需要先在神秘入口解锁后才能安装")
-        await Plugin.install(self)
+        raise ValueError("请在桌面插件中心通过 Runtime 批次安装或更新")

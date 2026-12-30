@@ -40,7 +40,7 @@ export interface PluginCenterContext {
   marketHideInstalled: Ref<boolean>
   /**
    * 提交启用、停用、重载或卸载命令：占用全局插件操作锁，按界面提示判断可否执行，
-   * 完成后提示并回读列表与用量。确认与拦截弹层由调用方先处理（见 lifecycleDecision）。
+   * 完成后提示并回读列表与用量。卸载确认由调用方先处理。
    */
   runLifecycle(view: InstalledPluginView, action: LifecycleAction): Promise<boolean>
 }
@@ -77,21 +77,16 @@ export function providePluginCenter(): PluginCenterContext {
     )
       void data.reload()
   })
-  const installation = usePluginInstallation(lock, {
-    onInstalled: data.reload,
-    queueBatch: batch.queueInstalls,
-    activeInstalls: () =>
-      activePluginTriggers.value.flatMap(trigger =>
-        trigger.action === 'install' ? [trigger.uid] : []
-      ),
-    latest: uid => data.market.value.find(entry => entry.uid === uid)?.document,
-  })
+  const installation = usePluginInstallation(batch, uid =>
+    data.market.value.some(entry => entry.uid === uid && entry.updateAvailable)
+  )
 
   const runLifecycle = async (view: InstalledPluginView, action: LifecycleAction) => {
     if (!actionEditable(view, action) || !lock.acquire({ uid: view.uid, action })) return false
     try {
-      const result = await api.runCommand(action, view.uid)
-      message.success(result.message || t('core.plugins.actionComplete'))
+      if (action !== 'enable' && action !== 'disable') return false
+      await api.runCommand(action, view.uid)
+      message.success(t('bootstrap.misc.pluginPending'))
       await data.reload()
       return true
     } catch (error) {

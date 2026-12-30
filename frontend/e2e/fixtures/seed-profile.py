@@ -92,21 +92,12 @@ def source_adapter_names(*roots: Path) -> set[str]:
 
 
 def install_fixture_wheels(sources: dict[str, Path], site_packages: Path) -> None:
-    """把待测 wheel 固定到隔离目录，让预装和宿主依赖求解使用同一份文件。"""
-    wheels = site_packages.parent / "fixture-wheels"
-    wheels.mkdir(parents=True, exist_ok=True)
-    requirements = []
+    """只向隔离测试目录安装指定的本地 wheel。"""
     files = []
     for package, wheel in sources.items():
         if not wheel.is_file() or parse_wheel_filename(wheel.name)[0] != package:
             raise RuntimeError(f"请提供 {package} 的 wheel 文件：{wheel}")
-        local_wheel = wheels / wheel.name
-        shutil.copy2(wheel, local_wheel)
-        requirements.append(f"{package} @ {local_wheel.as_uri()}")
-        files.append(str(local_wheel))
-    (site_packages.parent / "e2e-wheel-requirements.txt").write_text(
-        "\n".join(requirements) + "\n", encoding="utf-8"
-    )
+        files.append(str(wheel))
     subprocess.run(
         [
             "uv",
@@ -137,7 +128,9 @@ async def main() -> None:
     """从隔离测试发行包装配浏览器环境，保留正常插件初始化、启用和配置写盘流程。"""
     test_plugins = Path(__file__).resolve().parents[3] / ".test-plugins"
     repo_plugins = Config.source_path / "plugins"
-    site_packages = Config.plugins_path / "pypi" / "site-packages"
+    from preview_host import use_fixture_site
+
+    site_packages = Path.cwd() / "e2e-fixtures" / "site-packages"
     plugins_only = "--plugins-only" in sys.argv
     if source_projects := os.environ.get("AUTO_MAS_E2E_PLUGIN_PROJECTS"):
         copy_source_projects(Path(source_projects), repo_plugins)
@@ -209,6 +202,7 @@ async def main() -> None:
         if name in local or not plugins_only:
             names.append(name)
     # 首次配置升级会清理旧历史，先走正式迁移，再写入现行格式的种子。
+    use_fixture_site(site_packages)
     bind_script_handlers()
     await Config.check_data(prepare_plugins=Plugin.initialize)
     for name in names:

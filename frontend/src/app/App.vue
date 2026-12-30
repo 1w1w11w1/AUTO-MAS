@@ -15,7 +15,8 @@ import TitleBar from './layout/TitleBar.vue'
 import UpdateModal from './layout/UpdateModal.vue'
 import GlobalPowerCountdown from './layout/GlobalPowerCountdown.vue'
 import AppClosingOverlay from './layout/AppClosingOverlay.vue'
-import BackendStartupOverlay from './layout/BackendStartupOverlay.vue'
+import { openLaunchLogWindow } from '@/core/runtime/launch'
+import { startSkippedInitializationStartup } from '@/app/bootstrap/skippedInitializationStartup'
 import CursorEffectLayer from './layout/CursorEffectLayer.vue'
 import AppearanceDecoration from './layout/AppearanceDecoration.vue'
 import AppearanceTryOnDock from './layout/AppearanceTryOnDock.vue'
@@ -152,26 +153,50 @@ onMounted(async () => {
     <DesktopSessionPromptDialog />
     <SessionConnectionPrompt />
     <AppearanceDecoration />
-    <!-- 初始化页面使用带标题栏的全屏布局 -->
-    <div v-if="isInitializationPage" class="initialization-container">
-      <TitleBar />
-      <div class="initialization-content">
-        <router-view />
-      </div>
-    </div>
     <!-- 独立页面（如日志窗口）使用全屏布局，不包含 AppLayout -->
-    <div v-else-if="isStandalonePage" class="standalone-container">
+    <div v-if="isStandalonePage" class="standalone-container">
       <!-- 桌面分身使用启动词表，交接期间也能运行。 -->
       <router-view />
     </div>
-    <!-- 其他页面使用带标题栏的应用布局 - 仅在初始化完成后挂载 -->
-    <div v-else-if="isAppReady || languageResources.requested" class="app-container">
+    <!-- 宿主导航只依赖本地词表。后端连接和业务词表不再遮住整个窗口。 -->
+    <div v-else class="app-container">
       <TitleBar />
+      <AppLayout v-if="isInitializationPage">
+        <router-view />
+      </AppLayout>
       <AppLayout
-        v-if="languageResources.ready && performanceStore.initialized"
+        v-else-if="isInitialized && languageResources.ready && performanceStore.initialized"
         @page-ready="pageReady = true"
       />
-      <I18nResourceGate v-else @retry="retryAppEntry" @recover="recoverInitialization" />
+      <AppLayout v-else>
+        <I18nResourceGate
+          v-if="languageResources.requested && !languageResources.ready"
+          @retry="retryAppEntry"
+          @recover="recoverInitialization"
+        />
+        <a-card v-else :title="t('bootstrap.navigation.comp_home')">
+          <a-alert
+            :type="isBootstrapping ? 'info' : 'warning'"
+            :message="
+              isBootstrapping
+                ? t('bootstrap.launch.starting')
+                : t('bootstrap.init.backend.notRunning')
+            "
+          />
+          <a-space style="margin-top: 16px">
+            <a-button
+              v-if="!isBootstrapping"
+              type="primary"
+              @click="startSkippedInitializationStartup()"
+            >
+              {{ t('bootstrap.i18n.retry') }}
+            </a-button>
+            <a-button @click="openLaunchLogWindow('主页')">{{
+              t('bootstrap.launch.viewLog')
+            }}</a-button>
+          </a-space>
+        </a-card>
+      </AppLayout>
       <AppearanceTryOnDock v-if="languageResources.ready && performanceStore.initialized" />
     </div>
 
@@ -194,7 +219,6 @@ onMounted(async () => {
 
     <!-- 应用关闭遮罩 - 始终可用 -->
     <AppClosingOverlay :visible="isClosing" />
-    <BackendStartupOverlay :visible="isBootstrapping && !languageResources.requested" />
     <CursorEffectLayer v-if="isAppReady && performanceStore.initialized" />
     <NewYearCelebration
       v-if="
@@ -226,37 +250,11 @@ onMounted(async () => {
   flex-direction: column;
 }
 
-.initialization-container {
-  position: relative;
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
-
-.initialization-content {
-  position: relative;
-  z-index: 1;
-  flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
-  width: 100%;
-  /* 隐藏滚动条但保留滚动功能 */
-  scrollbar-width: none;
-  /* Firefox */
-  -ms-overflow-style: none;
-  /* IE/Edge */
-}
-
 .standalone-container {
   position: relative;
   z-index: 1;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
-}
-
-/* 隐藏 Webkit 浏览器的滚动条 */
-.initialization-content::-webkit-scrollbar {
-  display: none;
 }
 </style>

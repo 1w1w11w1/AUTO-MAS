@@ -1563,7 +1563,7 @@
   "core.plugins.title": "プラグインセンター",
   "core.plugins.remoteReadOnly": "Web ではプラグインの閲覧のみ可能です。インストール・更新・アンインストールはホストのデスクトップで行ってください",
   "core.plugins.uninstall": "アンインストール",
-  "core.plugins.uninstallConfirmContent": "「{name}」とそのすべての設定を削除します。このプラグインまたは影響を受ける依存プラグインがアダプターの場合、対応するマネージドスクリプト（アカウントと関連プランを含む）、またはゲームとデバイスの設定も削除されます。この操作は元に戻せません。続行しますか？",
+  "core.plugins.uninstallConfirmContent": "再起動後に「{name}」を削除しますか？ 設定とキューの参照は保持されます。依存する機能は一時的に使えなくなります。",
   "core.plugins.uninstallConfirmTitle": "プラグインをアンインストールしますか？",
   "core.plugins.reviewSavedField": "この項目はバックグラウンドでも変更されました。編集を残すと、次回の保存で項目全体が上書きされます。",
   "core.plugins.useSavedValue": "保存済みの値を使う",

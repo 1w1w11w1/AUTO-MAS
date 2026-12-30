@@ -12,7 +12,6 @@ from app.core.config.upgrade import _minimum_version
 from app.core.plugin.required import (
     RequiredPlugin,
     collect_required_plugins,
-    enable_discovered_required_plugins,
     ensure_required_plugins,
     evaluate_required_plugins,
     preload_missing_plugins,
@@ -388,16 +387,13 @@ async def test_managed_startup_never_installs_in_process(monkeypatch):
     from app.core import Config, Plugin
     from app.core.config import upgrade
 
-    async def forbidden_install(*args, **kwargs):
-        raise AssertionError("受管启动不得在进程内装包")
-
     monkeypatch.setenv("AUTO_MAS_OPERATION_ID", OPERATION_ID)
-    monkeypatch.setattr(Plugin, "install", forbidden_install)
+    assert not hasattr(Plugin, "install")
     monkeypatch.setattr(
         type(Config.plugin_registry), "by_name", lambda self, name: None
     )
     with pytest.raises(BusinessStartupError) as raised:
-        await upgrade.install_adapter_plugins(
+        await upgrade.activate_adapter_plugins(
             {
                 "maa_adapter": "auto-mas-maa-adapter",
                 "baah_adapter": "auto-mas-baah-adapter",
@@ -423,9 +419,6 @@ async def test_managed_startup_requires_only_referenced_star_rail_adapter(
     from app.core import Config, Plugin
     from app.core.config import upgrade
 
-    async def forbidden_install(*args, **kwargs):
-        raise AssertionError("受管启动不得在进程内装包")
-
     uid = "6f2b1f31-9a44-4d13-8b9e-19f7d2c3a401"
     io.write_file(
         tmp_path / "scripts.yaml",
@@ -438,12 +431,12 @@ async def test_managed_startup_requires_only_referenced_star_rail_adapter(
     assert set(required) == {plugin}
 
     monkeypatch.setenv("AUTO_MAS_OPERATION_ID", OPERATION_ID)
-    monkeypatch.setattr(Plugin, "install", forbidden_install)
+    assert not hasattr(Plugin, "install")
     monkeypatch.setattr(
         type(Config.plugin_registry), "by_name", lambda self, name: None
     )
     with pytest.raises(BusinessStartupError) as raised:
-        await upgrade.install_adapter_plugins(required)
+        await upgrade.activate_adapter_plugins(required)
     assert [(item.plugin_name, item.reason) for item in raised.value.missing] == [
         (plugin, "not_installed")
     ]
@@ -501,17 +494,14 @@ async def test_takeover_load_or_enable_failure_lists_plugin(
         if step == "enable":
             raise RuntimeError(f"启用失败：{SECRET}")
 
-    async def forbidden_install(*args, **kwargs):
-        raise AssertionError("插件已装好，不应再装")
-
-    monkeypatch.setattr(Plugin, "install", forbidden_install)
+    assert not hasattr(Plugin, "install")
     monkeypatch.setattr(Plugin, "load", load)
     monkeypatch.setattr(Plugin, "enable", enable)
     monkeypatch.setattr(
         type(Config.plugin_registry), "by_name", lambda self, name: record
     )
     with pytest.raises(BusinessStartupError) as raised:
-        await upgrade.install_adapter_plugins({"maa_adapter": "auto-mas-maa-adapter"})
+        await upgrade.activate_adapter_plugins({"maa_adapter": "auto-mas-maa-adapter"})
     error = raised.value
     assert (error.stage, error.code) == (
         "plugin_load",
@@ -551,14 +541,14 @@ async def test_takeover_load_or_enable_failure_lists_plugin(
 async def test_upgrade_respects_explicit_disable(monkeypatch, name, package):
     """主动停用的适配器不能被迁移重新启用，缺失原因供启动修复页展示。"""
     from app.core import Config
-    from app.core.config.upgrade import install_adapter_plugins
+    from app.core.config.upgrade import activate_adapter_plugins
 
     record = _record(name, package, enabled=False, state=PluginState.DISABLED)
     monkeypatch.setattr(
         type(Config.plugin_registry), "by_name", lambda self, plugin_name: record
     )
     with pytest.raises(BusinessStartupError) as raised:
-        await install_adapter_plugins({name: package})
+        await activate_adapter_plugins({name: package})
     assert [(item.plugin_name, item.reason) for item in raised.value.missing] == [
         (name, "disabled")
     ]
@@ -566,10 +556,10 @@ async def test_upgrade_respects_explicit_disable(monkeypatch, name, package):
 
 
 @pytest.mark.asyncio
-async def test_install_failure_is_aggregated_with_confirmed_missing_plugins(
+async def test_missing_plugins_are_aggregated_without_installation(
     monkeypatch, tmp_path
 ):
-    """普通启动补装时某插件装包抛原始异常，不丢掉已核对出的其他插件，统一汇总。"""
+    """启动时统一汇总缺失插件，不尝试在线安装。"""
     from app.core import Config, Plugin
     from app.core.config import upgrade
     from app.plugin.errors import PluginPrecheckError
@@ -589,16 +579,13 @@ async def test_install_failure_is_aggregated_with_confirmed_missing_plugins(
     async def load(target):
         raise PluginPrecheckError(f"无法导入插件包: {SECRET}")
 
-    async def install(*args, **kwargs):
-        raise OSError(f"wheel unavailable: {SECRET}")
-
-    monkeypatch.setattr(Plugin, "install", install)
+    assert not hasattr(Plugin, "install")
     monkeypatch.setattr(Plugin, "load", load)
     monkeypatch.setattr(
         type(Config.plugin_registry), "by_name", lambda self, name: records.get(name)
     )
     with pytest.raises(BusinessStartupError) as raised:
-        await upgrade.install_adapter_plugins(
+        await upgrade.activate_adapter_plugins(
             {
                 "maa_adapter": "auto-mas-maa-adapter",
                 "baah_adapter": "auto-mas-baah-adapter",
@@ -613,7 +600,7 @@ async def test_install_failure_is_aggregated_with_confirmed_missing_plugins(
         (item.plugin_name, item.reason, item.error_type) for item in error.missing
     ] == [
         ("maa_adapter", "load_failed", "PluginPrecheckError"),
-        ("baah_adapter", "not_installed", "OSError"),
+        ("baah_adapter", "not_installed", None),
     ]
     assert SECRET not in str(error)
     assert SECRET not in json.dumps(
@@ -621,74 +608,3 @@ async def test_install_failure_is_aggregated_with_confirmed_missing_plugins(
     )
     # 首个插件的原异常留在原因链里供日志排查。
     assert type(error.__cause__).__name__ == "PluginPrecheckError"
-
-
-@pytest.mark.asyncio
-async def test_restart_hint_survives_aggregation(monkeypatch):
-    """专项新版本已装进候选目录、要重启才生效：汇总后的摘要仍带这句提示。"""
-    from app.core.config import upgrade
-    from app.core.config.upgrade import RequiredPluginUnavailable
-    from app.core.plugin.required import build_missing_plugin
-
-    async def staged(name, package):
-        missing = build_missing_plugin(name, package, "version_mismatch")
-        raise RequiredPluginUnavailable(missing, note=upgrade.BELOW_MINIMUM_RESTART)
-
-    monkeypatch.setattr(upgrade, "install_adapter_plugin", staged)
-    with pytest.raises(BusinessStartupError) as raised:
-        await upgrade.install_adapter_plugins({"maa_adapter": "auto-mas-maa-adapter"})
-    error = raised.value
-    assert upgrade.BELOW_MINIMUM_RESTART in str(error)
-    assert [(item.plugin_name, item.reason) for item in error.missing] == [
-        ("maa_adapter", "version_mismatch")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_discovered_enable_failure_does_not_hide_other_missing(
-    monkeypatch, tmp_path
-):
-    """自动登记的插件启用失败不提前中止，与其他缺包在同一轮一起报出。"""
-    from app.core import Config, Plugin
-
-    config_path = tmp_path / "config"
-    config_path.mkdir()
-    _write_scripts(config_path, "MaaConfig")
-    io.write_file(
-        config_path / "games.yaml",
-        {
-            "order": [{"uid": "g-mumu", "type": "MuMuGame"}],
-            "data": {"g-mumu": {}},
-        },
-    )
-    auto = _record(
-        "maa_adapter",
-        "auto-mas-maa-adapter",
-        MAA_MINIMUM,
-        enabled=False,
-        state=PluginState.DISABLED,
-        auto_registered=True,
-    )
-    records = [_core(), auto]
-
-    async def fail_enable(target):
-        raise RuntimeError(f"启用失败：{SECRET}")
-
-    monkeypatch.setattr(Plugin, "_initialized", True, raising=False)
-    monkeypatch.setattr(Plugin, "startup_errors", {}, raising=False)
-    monkeypatch.setattr(Plugin, "enable", fail_enable)
-    monkeypatch.setattr(
-        type(Config.plugin_registry), "values", lambda self: iter(records)
-    )
-
-    await enable_discovered_required_plugins(config_path)
-    with pytest.raises(BusinessStartupError) as raised:
-        ensure_required_plugins(config_path)
-    error = raised.value
-    assert [
-        (item.plugin_name, item.reason, item.error_type) for item in error.missing
-    ] == [
-        ("maa_adapter", "not_enabled", "RuntimeError"),
-        ("mumu_adapter", "not_installed", None),
-    ]
-    assert SECRET not in str(error)

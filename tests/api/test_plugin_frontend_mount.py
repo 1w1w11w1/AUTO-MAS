@@ -374,7 +374,7 @@ async def test_panel_event_never_follows_a_replaced_plugin_or_target(demo, monke
     assert event["activationId"] != activation
 
 
-async def test_disable_reenable_and_reload_asset_revision(demo):
+async def test_disable_and_reenable_asset_revision(demo):
     client, record, ui = demo
     before = (await registry_document(client, record))["frontend"]
     old_url = asset_url(record, before["revision"], "plan.js")
@@ -394,18 +394,6 @@ async def test_disable_reenable_and_reload_asset_revision(demo):
     assert current["revision"] == before["revision"]
     assert current["activationId"] != before["activationId"]
     assert (await client.get(old_url)).status_code == 200
-
-    updated = original + b"\n// Updated wheel\n"
-    (ui / "plan.js").write_bytes(updated)
-    assert (await client.get(old_url)).content == original
-    await Plugin.reload(record)
-    reloaded = (await registry_document(client, record))["frontend"]
-    assert reloaded["revision"] != current["revision"]
-    assert reloaded["activationId"] != current["activationId"]
-    assert (await client.get(old_url)).status_code == 404
-    response = await client.get(asset_url(record, reloaded["revision"], "plan.js"))
-    assert response.status_code == 200
-    assert response.content == updated
 
 
 async def test_stale_activation_rejects_config_and_trigger_writes(demo):
@@ -717,38 +705,10 @@ async def test_host_and_declarative_blocks_enable_without_ui_directory(
     assert document["providedScript"]["blockSurfaces"] == ["script", "setup"]
 
 
-async def test_manifest_only_reload_revokes_session(demo):
-    client, record, ui = demo
-    before = (await registry_document(client, record))["frontend"]
-    path = ui / "manifest.json"
-    manifest = json.loads(path.read_bytes())
-    manifest["pages"]["plan"]["web"]["styles"] = []
-    path.write_text(json.dumps(manifest), encoding="utf8")
-    await Plugin.reload(record)
-    after = (await registry_document(client, record))["frontend"]
-    assert after["revision"] != before["revision"]
-    assert after["pages"]["plan"]["web"]["styles"] == []
-    assert (
-        await client.get(asset_url(record, before["revision"], "plan.js"))
-    ).status_code == 404
-    plan_id, plan_entry = await Config.add_plan("Demo15PlanConfig")
-    plan = cast("Demo15PlanConfig", plan_entry)
-    response = await client.post(
-        "/api/plan/update",
-        json={"planId": str(plan_id), "data": {"First": {"Count": 8}}},
-        headers={
-            "X-Plugin-Ui-Provider": "demo15",
-            "X-Plugin-Ui-Page": "plan",
-            "X-Plugin-Ui-Activation": before["activationId"],
-        },
-    )
-    assert response.status_code == 409 and plan.First.Count == 1
-
-
-async def test_installed_plugin_cannot_take_demo_plan_and_releases_resources(
+async def test_pending_uninstall_cannot_take_demo_plan_and_keeps_resources(
     host, demo, tmp_path, monkeypatch
 ):
-    """用另一个已安装发行包认领正在运行的计划，仅隔离实际的 uv 卸包操作。"""
+    """用另一个已安装发行包认领正在运行的计划，批次交接前仍保留原插件资源。"""
     _, owner, _ = demo
     package = tmp_path / "panel_probe"
     ui = package / "ui"
@@ -841,15 +801,8 @@ async def test_installed_plugin_cannot_take_demo_plan_and_releases_resources(
     ).status_code == 403
     url = asset_url(record, frontend["revision"], "settings.js")
     assert (await host.get(url)).content == b"settings"
-
-    from app.plugin import uv as uv_tool
-
-    monkeypatch.setattr(uv_tool, "uninstall", AsyncMock())
-    monkeypatch.setattr(Config, "setting", type(Config.setting).build())
-    await Plugin.uninstall(record)
-    assert (await host.get(url)).status_code == 404
     messages, _ = await I18n.get_messages("en-US")
-    assert "panel_probe" not in cast(dict[str, object], messages["plugins"])
+    assert "panel_probe" in cast(dict[str, object], messages["plugins"])
     assert (await registry_document(host, owner))["frontend"]["pages"]["plan"]
 
 

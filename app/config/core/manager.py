@@ -22,6 +22,7 @@ from app.utils import get_logger
 from app.utils import io as _utils_io
 
 from ..errors import ConfigAggregateError, ConfigPersistenceError, ReportableError
+from .edits import Edit, FileEdits, Location
 
 logger = get_logger("配置持久化")
 trigger_logger = get_logger("配置触发器")
@@ -84,6 +85,7 @@ class TransactionContext:
         self.scope_id = uuid4()
         self.active = True
         self.staged_nodes: dict[int, weakref.ReferenceType[ConfigNode]] = {}
+        self.edits: list[tuple[FileEdits, Location, Edit]] = []
         self.persist_roots: dict[UUID, tuple[ConfigNode, bool]] = {}
         self.ui_nodes: set[UUID] = set()
         self.triggers: list[tuple[ConfigEntry, str, str, bool]] = []
@@ -930,6 +932,7 @@ class ConfigManager:
         ctx.staged_nodes.clear()
         ctx.registered.clear()
         ctx.persist_roots.clear()
+        ctx.edits.clear()
 
     def _finish_root_transaction(
         self, ctx: TransactionContext, need_save: bool
@@ -1052,6 +1055,7 @@ class ConfigManager:
                 ctx.parent.registered.append(unit)
         need_save = False
         if ctx.parent is not None:
+            ctx.parent.edits.extend(ctx.edits)
             ctx.parent.persist_roots.update(ctx.persist_roots)
             ctx.parent.triggers.extend(ctx.triggers)
             ctx.parent.ui_nodes.update(ctx.ui_nodes)
@@ -1060,6 +1064,8 @@ class ConfigManager:
             ctx.rollback_callbacks.clear()
             ctx.commit_callbacks.clear()
         else:
+            for target, location, edit in ctx.edits:
+                target.pending.append((location, edit))
             for uid, (root, from_file) in ctx.persist_roots.items():
                 record = self._roots.get(uid)
                 if record is not None and record.node is root:
@@ -1269,10 +1275,11 @@ class ConfigManager:
         full: bool = True,
         force: bool = False,
         written: set[Path] | None = None,
+        only: ConfigNode | None = None,
     ) -> list[ConfigPersistenceError]:
         """调用方持执行入口；逐根隔离失败，同步原子写入期间不让出稳定状态。"""
         errors: list[ConfigPersistenceError] = []
-        for root in self.iter_persist_roots():
+        for root in (only,) if only is not None else self.iter_persist_roots():
             record = self._roots.get(root.uid)
             if record is None or record.node is not root:
                 continue
@@ -1306,19 +1313,26 @@ class ConfigManager:
                 continue
             phase: Literal["export", "write"] = "export"
             try:
-                payload = await root.to_dict()
-                if self._roots.get(root.uid) is not record:
-                    continue
-                phase = "write"
-                # 激活、还原也会推进修订号，内容相同就保留原文件。
-                if (
-                    not record.path.is_file()
-                    or _utils_io.read_dict_file(record.path, allow_empty=True)
-                    != payload
-                ):
-                    _utils_io.write_file(record.path, payload)
-                    if written is not None:
-                        written.add(record.path.absolute())
+                if root._patch_file:
+                    if root._file_edits is None or root._file_edits.path != record.path:
+                        raise ValueError("插件配置必须从登记的文件激活")
+                    phase = "write"
+                    changed = root._file_edits.save()
+                else:
+                    payload = await root.to_dict()
+                    if self._roots.get(root.uid) is not record:
+                        continue
+                    phase = "write"
+                    disk = (
+                        _utils_io.read_dict_file(record.path, allow_empty=True)
+                        if record.path.is_file()
+                        else None
+                    )
+                    changed = disk != payload
+                    if changed:
+                        _utils_io.write_file(record.path, payload)
+                if changed and written is not None:
+                    written.add(record.path.absolute())
             except Exception as exc:
                 if self._roots.get(root.uid) is not record:
                     continue
@@ -1332,6 +1346,24 @@ class ConfigManager:
                 if recovered is not None:
                     logger.info(f"配置保存已恢复：{record.path}")
         return errors
+
+    async def flush_root(self, node: ConfigNode) -> None:
+        """仅确认指定文件。与全局刷盘共用写入与失败重试逻辑。"""
+        if self.in_transaction:
+            raise RuntimeError("事务内不能刷盘")
+        async with self.execution_gate():
+            if not self.is_persist_root(node) or node.persist_blocked is not None:
+                raise ValueError("配置未登记或加载失败，无法保存")
+            errors = await self._debounced_save_impl(force=True, only=node)
+            if errors:
+                raise errors[0].cause
+
+    async def release_root(self, node: ConfigNode) -> None:
+        """失败时保留登记和待写操作，供再次启用时重试。"""
+        async with self.execution_gate():
+            if node.persist_blocked is None and self.is_persist_root(node):
+                await self.flush_root(node)
+            self.unregister_root(node)
 
     async def flush(self, *, written: set[Path] | None = None) -> None:
         """跳过防抖并尝试全部根；成功代表本轮已写盘，区别于内存 commit。"""

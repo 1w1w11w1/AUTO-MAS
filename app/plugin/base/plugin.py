@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from app.core.background_tasks import BackgroundTaskGroup
     from app.models.config import PluginConfig, PluginRecord
+    from app.plugin.configs import PluginConfigs
     from app.plugin.services import ServiceResolver
     from app.plugin.ws_relay import PluginWsRelay
 
@@ -26,6 +27,7 @@ class BasePlugin:
     config_class: ClassVar[type[PluginConfig] | None] = None
     api_router: ClassVar[APIRouter | None] = None
     services: ServiceResolver
+    configs: PluginConfigs
 
     def __init__(
         self, config: PluginConfig | None = None, record: PluginRecord | None = None

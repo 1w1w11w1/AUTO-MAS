@@ -11,7 +11,6 @@ import {
 import PluginAvatar from '../components/PluginAvatar.vue'
 import PluginDetailDrawer from '../components/PluginDetailDrawer.vue'
 import PluginStatusTag from '../components/PluginStatusTag.vue'
-import LifecycleGuardDialog from '../installed/LifecycleGuardDialog.vue'
 import { useInstalledActions } from '../installed/useInstalledActions'
 import { installPhaseLabelKey, type MarketEntryView } from '../pluginCenterModel'
 import { usePluginCenter } from '../usePluginCenter'
@@ -222,15 +221,6 @@ const handleDrawerInstall = (entry: MarketEntryView) => {
       @close="drawerUid = null"
       @lifecycle="(view, action) => installedActions.request(view, action)"
       @install="handleDrawerInstall"
-    />
-
-    <LifecycleGuardDialog
-      :view="installedActions.guardView.value"
-      :action="installedActions.guardAction.value"
-      :decision="installedActions.guardDecision.value"
-      :usage-loading="data.usage.loading.value"
-      @close="installedActions.closeGuard"
-      @retry="installedActions.retryUsage"
     />
   </div>
 </template>

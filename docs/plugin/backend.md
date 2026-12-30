@@ -81,6 +81,25 @@ class ExampleAdapterPlugin(ScriptAdapterPlugin):
 
 ## 4. 配置模型、计划表与配置恢复
 
+### 校验器和写入边界
+
+校验器可以读取相关字段检查约束，失败时抛出 `ValueError`。禁止在校验器中给其他字段赋值或原地修改列表、字典。由调用方决定是拒绝编辑、提示错误还是执行明确的迁移。派生显示值使用 Virtual，历史数据修正使用迁移入口。
+
+例如把执行区间从 8–12 点调整到 13–15 点，调用方在同一事务中显式提交两个字段。先修改结束时间，确保中间值也符合开始时间早于结束时间的约束。
+
+```python
+from auto_mas_core import config_manager
+
+async with config_manager.transaction():
+    config.schedule.end = 15
+    config.schedule.start = 13
+    await config.commit()
+```
+
+插件合规检查 `BASE-S15` 会报告可静态识别的配置组模型校验器直接赋值。普通 Pydantic 业务模型不在该规则范围内。静态检查不能保证任意 Python 回调都无副作用。
+
+### 模型声明与恢复
+
 - **托管与账号**：分别继承 `ScriptEntry` 与 `UserEntry`，沿用配置框架的字段声明、事务、`lock_x` / `commit`、脱敏字段与 `legacy(...)` 迁移机制。
 - **插件计划**：继承 `PlanEntry` 并挂到 `ScriptTypeDecl.plan_type`。
   - 宿主 `AppConfig.add_plan` 从 `Config.PlanConfig.entry_types` 按**插件计划类名**解析类型（因此配置类名属于持久化契约，不可随意改名）。

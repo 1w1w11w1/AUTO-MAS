@@ -4,7 +4,7 @@ import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'nod
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { parse, stringify } from 'yaml'
 
 const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -547,28 +547,14 @@ async function seedPluginProfile(dataRoot, pluginsOnly) {
     .split(path.delimiter)
     .filter(Boolean)
     .map(wheel => path.resolve(wheel))
-  const wheelEnv =
-    maaEndWheel || baahWheel || okwwWheel || extraWheels.length
-      ? {
-          // uv 会在别处解析依赖，文件 URL 也能保留临时目录里的空格。
-          UV_OVERRIDE: [
-            pathToFileURL(path.join(dataRoot, 'plugins', 'pypi', 'e2e-wheel-requirements.txt'))
-              .href,
-            process.env.UV_OVERRIDE,
-          ]
-            .filter(Boolean)
-            .join(' '),
-        }
-      : {}
   await runProfileSeed(dataRoot, 'seed-profile.py', pluginsOnly ? ['--plugins-only'] : [], {
     AUTO_MAS_E2E_PLUGIN_PROJECTS: projects ? path.resolve(projects) : '',
     AUTO_MAS_E2E_MAAEND_WHEEL: maaEndWheel ? path.resolve(maaEndWheel) : '',
     AUTO_MAS_E2E_OKWW_WHEEL: okwwWheel ? path.resolve(okwwWheel) : '',
     AUTO_MAS_E2E_BAAH_WHEEL: baahWheel ? path.resolve(baahWheel) : '',
     AUTO_MAS_E2E_EXTRA_WHEELS: extraWheels.join(path.delimiter),
-    ...wheelEnv,
   })
-  return wheelEnv
+  return { AUTO_MAS_E2E_FIXTURE_SITE: '1' }
 }
 
 export function parseLauncherArgs(argv, env = process.env) {

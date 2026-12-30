@@ -120,7 +120,7 @@ async def pair(isolated_app_paths, monkeypatch, tmp_path):
                     "import_name": name,
                     "source": "local",
                     "package_name": name.replace("_", "-"),
-                    "enabled": False,
+                    "enabled": name == "svc_provider",
                 }
             },
         )

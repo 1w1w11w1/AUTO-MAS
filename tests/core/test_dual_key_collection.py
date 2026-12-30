@@ -233,12 +233,13 @@ async def test_persisted_duplicate_index_is_rejected(tmp_path):
 @pytest.mark.asyncio
 async def test_type_validator_cannot_move_existing_identity():
     record = record_type()
-    records = DualKeyCollection.build([record])
+    mutated = type("MutatedRecord", (record_type(change_index=True),), {})
+    records = DualKeyCollection.build([record, mutated])
     await records.activate()
     uid = records.add(record, payload={"info": {"index": "stable"}})
     await records.commit()
     initial = await records.to_dict()
-    records.reload_type(record_type(change_index=True))
+    records.replace_type(uid, mutated, payload={"info": {"index": "stable"}})
     with pytest.raises(ConfigAggregateError, match="类型变更"):
         await records.commit()
     assert await records.to_dict() == initial

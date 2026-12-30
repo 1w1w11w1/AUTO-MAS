@@ -106,11 +106,14 @@ import { useI18n } from 'vue-i18n'
 import { useConfirm } from '@/shared/composables/useConfirm'
 import draggable from 'vuedraggable'
 import type { ScriptListItem, ScriptListUser } from '@/modules/scripts/scriptListModel'
-import { useScriptApi } from '@/core/scripts/useScriptApi'
+import { message } from 'ant-design-vue'
+import { analyticsCountBucket } from '@/core/telemetry/analytics'
+import { saveDisplayOrder } from '../scriptOrder'
+import { observeFeature } from '@/core/telemetry/featureAnalytics'
 import { useUserApi } from '@/core/scripts/useUserApi'
 const { t } = useI18n()
 const { confirm } = useConfirm()
-const { reorderScript } = useScriptApi()
+
 const { reorderUser } = useUserApi()
 interface Props {
   scripts: ScriptListItem[]
@@ -216,9 +219,21 @@ const expandAllUsers = () => {
 const onScriptDragEnd = async () => {
   if (props.searching) return
   const scriptIds = localScripts.value.map(s => s.id)
-  const success = await reorderScript(scriptIds)
-  if (success) {
+  try {
+    await observeFeature(
+      'script_manage_finished',
+      {
+        action: 'reorder',
+        script_type: 'multi',
+        count_bucket: analyticsCountBucket(scriptIds.length),
+      },
+      async () => saveDisplayOrder(scriptIds),
+      () => 'success'
+    )
     emit('scriptsReordered', localScripts.value)
+  } catch {
+    localScripts.value = [...props.scripts]
+    message.error(t('core.apiErrors.scriptOrderFailed'))
   }
 }
 

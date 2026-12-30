@@ -142,6 +142,18 @@ def test_batch_rollback_boot_uses_runtime_restored_data(tmp_path):
         "kind": "online_plugin_batch",
         "status": "in_progress",
         "stage": "verifying_boot",
+        "pluginBatch": {
+            "selection": {
+                "installs": [
+                    {"pluginName": "maa_adapter", "packageName": "auto-mas-maa-adapter"}
+                ],
+                "uninstalls": [],
+            }
+        },
+        "candidate": {
+            "pluginPins": [{"packageName": "auto-mas-maa-adapter", "version": "0.1.4"}]
+        },
+        "failureEvidence": {"choices": []},
         "backup": backup,
     }
     active.write_text(json.dumps(record), encoding="utf-8")

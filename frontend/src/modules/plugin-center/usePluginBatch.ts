@@ -91,6 +91,7 @@ export function usePluginBatch(
         message.error(apiErrorMessage(error, t('core.plugins.actionFailed')))
         throw error
       })
+    if (!available.value) message.error(t('bootstrap.pluginConflict.runtimeUnsupported'))
     return available.value
   }
 
@@ -213,6 +214,7 @@ export function usePluginBatch(
     enabled,
     queueInstalls,
     queueUninstall,
+    isRemoving: (name?: string | null) => !!name && draft.value.uninstalls.includes(name),
     remove,
     preview,
     confirm,

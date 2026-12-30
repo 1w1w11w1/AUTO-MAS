@@ -68,7 +68,6 @@ async def build_online_solver_input(request: SolverInputRequest) -> dict[str, An
         )
         for meta in Config.plugin_catalog.values()
     ]
-    legacy_plugins_site = Config.plugins_path / "pypi" / "site-packages"
     host_sites = tuple(Path(p) for p in std_site.getsitepackages())
 
     result = await asyncio.to_thread(
@@ -77,7 +76,6 @@ async def build_online_solver_input(request: SolverInputRequest) -> dict[str, An
         installed_records=installed_records,
         catalog_display=catalog_display,
         config_dir=Config.config_path,
-        legacy_plugins_site_dir=legacy_plugins_site,
         repo_root=Config.source_path,
         host_site_dirs=host_sites,
     )
@@ -86,13 +84,6 @@ async def build_online_solver_input(request: SolverInputRequest) -> dict[str, An
         for plugin in result.get("plugins", ()):
             if plugin["pluginName"] in protected:
                 plugin["protected"] = True
-            if plugin.get("action") == "uninstall" and any(
-                plugin["affectedData"].get(key, 0) for key in ("scripts", "plans")
-            ):
-                raise SolverInputError(
-                    "UNINSTALL_CONFIG_IN_USE",
-                    f"{plugin['displayName']} 仍被现有托管或计划使用，不能只移除插件包",
-                )
     # 受管环境直接加载源码里的 Core，热更和整包升级也可能没有 dist-info。
     loaded_sdk = Plugin.core_sdk_version
     if request.onlineBatchApply or (
@@ -150,18 +141,4 @@ def _check_batch_selection(request: SolverInputRequest) -> None:
         ):
             raise SolverInputError(
                 "UNINSTALL_SELECTION_CHANGED", f"{name} 当前不可卸载，请重选"
-            )
-        kinds = record.info.config_types
-        collections = (
-            ("script", Config.ScriptConfig),
-            ("plan", Config.PlanConfig),
-        )
-        if any(
-            kinds.get(kind) == type(item).__name__
-            for kind, collection in collections
-            for item in collection.values()
-        ):
-            raise SolverInputError(
-                "UNINSTALL_CONFIG_IN_USE",
-                f"{name} 仍被现有配置引用。请先通过停用或配置页处理相关配置，再重新预览",
             )

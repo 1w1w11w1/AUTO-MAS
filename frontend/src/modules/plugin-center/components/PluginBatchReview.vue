@@ -183,12 +183,7 @@ function toggleRemoval(name: string, checked: boolean) {
         <a-checkbox
           :aria-label="t('bootstrap.pluginBatch.uninstall') + ' ' + row.name"
           :indeterminate="linked.has(row.pluginName) && !rows.uninstalls.includes(row.pluginName)"
-          :disabled="
-            row.protected ||
-            !row.affectedData ||
-            !!row.affectedData?.scripts ||
-            !!row.affectedData?.plans
-          "
+          :disabled="row.protected || !row.affectedData"
           :checked="rows.uninstalls.includes(row.pluginName)"
           @change="toggleRemoval(row.pluginName, $event.target.checked)"
         />

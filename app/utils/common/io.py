@@ -699,7 +699,7 @@ def read_file(
     Returns:
         dict[str, Any] | str: 已知格式解析后的结构; 未知格式返回原始字符串; 不存在返回空 ``{}``
     """
-    if not path.exists():
+    if raw is None and not path.exists():
         return {}
     _suffix = (format or path.suffix).lower()
     codec = _CODECS.get(_ALIASES.get(_suffix, _suffix))
@@ -746,7 +746,11 @@ def _is_empty_yaml_document(
 
 
 def read_dict_file(
-    path: Path, *, format: str | None = None, allow_empty: bool = False
+    path: Path,
+    *,
+    format: str | None = None,
+    allow_empty: bool = False,
+    raw: bytes | None = None,
 ) -> dict[str, Any]:
     """
     严格读取映射型配置文件: 解析失败或根节点非映射时抛 ``ConfigCorruptedError``
@@ -764,6 +768,7 @@ def read_dict_file(
         path: 文件路径, 未显式指定 ``format`` 时以其后缀决定解析格式
         format: 强制使用的解析器后缀 (含点); 读上游非原子写落盘的 YAML
             (进程被杀/断电可能残留 NUL 填充) 建议传 ``.sanitized.yaml``
+        raw: 预读的文件字节，确保基线和解析使用同一份内容
         allow_empty: 是否把真正的空 YAML 文档视为 ``{}``；显式 ``null``
             不受此选项放宽
 
@@ -776,10 +781,11 @@ def read_dict_file(
     文件锁 / 竞态删除等读取失败（``OSError``）不是内容损坏, 原样上抛交调用
     方按读取失败处理, 不进入 409/强制恢复决策分支误导用户对好文件确认。
     """
-    if not path.exists():
+    if raw is None and not path.exists():
         return {}
     try:
-        raw = path.read_bytes()
+        if raw is None:
+            raw = path.read_bytes()
         data = read_file(path, format=format, raw=raw)
     except OSError:
         raise
@@ -816,14 +822,24 @@ def write_file(
         encoding: 写盘编码, 默认 ``utf-8``
         format: 强制使用的序列化器后缀 (含点), 忽略 ``path`` 实际后缀; 默认 ``None`` 按后缀推断
     """
+    atomic_write(path, encode_file(path, payload, encoding=encoding, format=format))
+
+
+def encode_file(
+    path: Path,
+    payload: dict[str, Any] | str,
+    *,
+    encoding: str = "utf-8",
+    format: str | None = None,
+) -> bytes:
+    """生成实际写入的字节，供持久化基线复用。"""
     _suffix = (format or path.suffix).lower()
     codec = _CODECS.get(_ALIASES.get(_suffix, _suffix))
     if codec is not None:
-        atomic_write(path, codec[0](payload, encoding))
-        return
+        return codec[0](payload, encoding)
     if not isinstance(payload, str):
         raise ValueError(f"不支持的配置文件格式 `{_suffix}`，且内容非字符串")
-    atomic_write(path, payload.encode(encoding))
+    return payload.encode(encoding)
 
 
 def migrate_legacy_dir(old_path: Path, new_path: Path) -> bool:

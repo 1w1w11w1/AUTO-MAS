@@ -125,29 +125,20 @@ async def run():
         patch.object(precheck, "host_dependencies", return_value=[]),
         patch.object(precheck, "candidates", return_value=[Config.work_path.as_uri()]),
         patch.object(discover, "_source_projects", return_value={core}),
-        patch.object(uv, "install", unavailable),
+        patch.object(uv, "install", unavailable, create=True),
         patch.object(power, "set_sleep_prevention", AsyncMock()),
     ):
         try:
             await Config.init_config(prepare_plugins=Plugin.initialize)
             assert Config.database_path.is_file()
-            assert attempted == __EXPECTED_SPECS__, attempted
+            assert not attempted and not (Config.plugins_path / 'pypi').exists()
         finally:
             await Plugin.shutdown()
 
 asyncio.run(run())
 """
-    expected = {"auto-mas-general-emulator-adapter"}
-    if sys.platform != "darwin":
-        expected.update(
-            {
-                "auto-mas-mumu-adapter>=0.1.1",
-                "auto-mas-ldplayer-adapter>=0.1.1",
-                "auto-mas-win-process-adapter",
-            }
-        )
-    _run_config_startup(tmp_path, code.replace("__EXPECTED_SPECS__", repr(expected)))
-    _run_config_startup(tmp_path, code.replace("__EXPECTED_SPECS__", "set()"))
+    _run_config_startup(tmp_path, code)
+    _run_config_startup(tmp_path, code)
 
 
 def test_unreadable_managed_blocks_startup_without_overwriting_config(tmp_path):

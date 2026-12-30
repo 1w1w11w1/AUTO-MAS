@@ -66,7 +66,6 @@ class CollectionChangeEvent:
         "set_order",
         "add_type",
         "remove_type",
-        "reload_type",
         "replace_type",
     ]
     collection: ConfigNode
@@ -75,5 +74,4 @@ class CollectionChangeEvent:
     old_order: list[CollectionOrderItem] | None = None
     order: list[CollectionOrderItem] | None = None
     entry_type: type | None = None
-    reloaded_uids: tuple[UUID, ...] | None = None
     add_arguments: CollectionAddArguments | None = None

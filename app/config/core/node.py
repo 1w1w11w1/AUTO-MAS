@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, PrivateAttr
 from app.utils import io as _utils_io
 
 from ..errors import ConfigAggregateError, DeletedNodeError
+from .edits import Edit, FileEdits
 from .manager import (
     ExecutionOwner,
     TransactionContext,
@@ -305,6 +306,9 @@ class ConfigNode(BaseModel):
     ] = PrivateAttr(default_factory=weakref.WeakKeyDictionary)
     _commit_lock: asyncio.Lock | None = PrivateAttr(default=None)
     # 激活出过错的节点只加载了一部分；整根写回会把没加载上的内容从盘上抹掉。
+    _patch_file: bool = PrivateAttr(default=False)
+    _file_edits: FileEdits | None = PrivateAttr(default=None)
+    _file_key: str | UUID | None = PrivateAttr(default=None)
     _persist_blocked: str | None = PrivateAttr(default=None)
     # ──────────────── 子类信号隔离 ────────────────
 
@@ -463,7 +467,7 @@ class ConfigNode(BaseModel):
             if self.is_locked and self._lock_x not in x_tokens():
                 raise ValueError("配置已锁定, 无法修改")
 
-            batch = list(queue)
+            batch = self._prepare_batch(queue)
             queue.clear()
             errors: list[Exception] = []
             try:
@@ -484,6 +488,9 @@ class ConfigNode(BaseModel):
                     queue.extend(batch)
                 raise
 
+    def _prepare_batch(self, queue: list[StagedOp]) -> list[StagedOp]:
+        return list(queue)
+
     async def _commit_op(self, op: StagedOp) -> None:
         raise NotImplementedError(op.kind.value)
 
@@ -502,6 +509,23 @@ class ConfigNode(BaseModel):
                 return cast(Self, workspace)
             ctx = ctx.parent
         return self
+
+    def _stage_edit(self, edit: Edit) -> None:
+        """只记录已编码的操作，不持有业务模型。子事务按提交顺序并入父事务。"""
+        ctx = config_manager.current
+        assert ctx is not None
+        node: ConfigNode = self
+        path: list[str | UUID] = []
+        while (parent := node.parent) is not None:
+            if parent.activation_state != NodeState.ACTIVE:
+                # 新建记录由集合在激活完成后一次写入。
+                return
+            if node._file_key is None:
+                raise ValueError("旧集合需先迁移再编辑")
+            path.append(node._file_key)
+            node = parent
+        assert node._file_edits is not None
+        ctx.edits.append((node._file_edits, tuple(reversed(path)), edit))
 
     def _build_workspace(self) -> None:
         ctx = config_manager.current
@@ -733,8 +757,14 @@ class ConfigNode(BaseModel):
                             previous.append((node, node._activation))
                             node._activation = activation
                         nodes.extend(node.iter_children())
-                    if self._pending_payload is not None:
-                        payload: dict[str, Any] = self._pending_payload
+                    payload: dict[str, Any]
+                    if self._patch_file and self.persist_path is not None:
+                        if self._pending_payload is not None:
+                            raise ValueError("payload 与 file 互斥")
+                        self._file_edits = FileEdits(self.persist_path)
+                        payload = self._file_edits.load()
+                    elif self._pending_payload is not None:
+                        payload = self._pending_payload
                     elif self.persist_path is not None:
                         payload = _utils_io.read_dict_file(
                             self.persist_path, allow_empty=True
@@ -950,6 +980,11 @@ class ConfigNode(BaseModel):
             raise ValueError("to_dict 仅用于已激活节点")
         if self.deleted:
             raise DeletedNodeError(self.uid)
+        return self._persist_document()
+
+    def _persist_document(self) -> dict[str, Any]:
+        if self._file_edits is not None:
+            return self._file_edits.snapshot()
         return self.model_dump(
             mode="json",
             context=ExportContext(audience="persist"),

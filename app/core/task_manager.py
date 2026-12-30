@@ -307,20 +307,22 @@ class _TaskManager:
                     raise RuntimeError(REMOTE_RESTART_QUEUE_UNAVAILABLE)
                 if not session and queue is None and not node.children:
                     raise ValueError("不选择队列时必须显式指定托管")
-                selections = (
-                    [node]
-                    if session
-                    else select(
+                if session:
+                    selections = [node]
+                elif queue is not None:
+                    selections = select(
                         node.children,
                         (
                             uid
                             for uid, item in queue.QueueItem.items()
                             if item.Info.ScriptId != "-"
-                        )
-                        if queue is not None
-                        else Config.ScriptConfig.keys(),
+                        ),
                     )
-                )
+                else:
+                    # 手动托管按本次请求顺序执行。队列项和账号仍遵守配置顺序。
+                    selections = list(node.children.values())
+                    if len({UUID(item.uid) for item in selections}) != len(selections):
+                        raise ValueError("不能重复选择同一托管")
                 script_classes = Config.script_classes
                 saved_settings = cache(sessions.configured_settings)
 
@@ -336,9 +338,7 @@ class _TaskManager:
                 for selected in selections:
                     item = queue.QueueItem[UUID(selected.uid)] if queue else None
                     script_id = item.Info.ScriptId if item else str(UUID(selected.uid))
-                    entry = Config.ScriptConfig.get(script_id)
-                    if entry is None:
-                        raise ValueError(f"托管不存在：{script_id}")
+                    entry = Config.require_script(script_id)
                     # 托管默认位置只用于正常运行，不决定原生编辑器的位置。
                     target = (
                         ExecutionSessionSpec()

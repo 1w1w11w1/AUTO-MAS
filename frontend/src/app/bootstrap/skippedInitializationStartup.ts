@@ -1,8 +1,5 @@
 import { managesBackendProcess } from '@/core/runtime/environment'
-import { translate as t } from '@/core/i18n'
-import { message } from 'ant-design-vue'
 import { useAppInitialization } from '@/core/lifecycle/useAppInitialization'
-import { navigateTo } from '@/app/router/instance'
 import { enterApp } from '@/app/bootstrap/appEntry'
 import { beginInitializationAnalytics } from '@/core/telemetry/analytics'
 import { connectionState } from '@/core/websocket/connection'
@@ -16,7 +13,7 @@ export function startSkippedInitializationStartup(): Promise<void> {
     return startupPromise
   }
 
-  const { beginBootstrap, finishBootstrap, resetInitializationStatus } = useAppInitialization()
+  const { beginBootstrap, finishBootstrap } = useAppInitialization()
   beginBootstrap()
   const operation = beginInitializationAnalytics()
 
@@ -65,12 +62,6 @@ export function startSkippedInitializationStartup(): Promise<void> {
       })
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`跳过初始化启动失败: ${errorMsg}`)
-      sessionStorage.setItem('disableInitializationSkip', 'true')
-      message.error(t('bootstrap.misc.backendFailedStartSwitching'))
-
-      // 取消尚未完成的主页跳转，初始化页落地前保留启动遮罩。
-      await navigateTo('/initialization', { replace: true })
-      resetInitializationStatus()
     } finally {
       finishBootstrap()
       startupPromise = null
