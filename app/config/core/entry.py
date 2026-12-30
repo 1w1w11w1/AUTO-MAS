@@ -642,7 +642,6 @@ class ConfigEntry(ConfigNode):
         if (
             len(queue) < 2
             or self.activation_state != NodeState.ACTIVE
-            or self.root._file_edits is None
             or _under_task_writes(self)
         ):
             return super()._prepare_batch(queue)
@@ -725,11 +724,10 @@ class ConfigEntry(ConfigNode):
         task_write = not use_init and _under_task_writes(self)
         if task_write:
             _require_task_result_entry(self)
-        track_fields = not use_init and self.root._file_edits is not None
         # 普通配置编辑先在独立候选上联合校验，不开启写事务、不发布信号。
         # 初始化与自动任务保留各自的上下文及权限核对。
         preview = None
-        if track_fields and not task_write:
+        if not use_init and not task_write:
             preview = self._make_workspace_shell(self.effective)
             for name in self._cfg_group_fields:
                 object.__setattr__(preview.__dict__[name], "_entry", preview)
@@ -756,7 +754,7 @@ class ConfigEntry(ConfigNode):
                 if _in_temporary_binding():
                     # 设备仅装配本次内存视图。保留校验但不触发可写结果的业务信号。
                     return
-                if track_fields and any(
+                if self.root.persist_path is not None and any(
                     name not in patch.get(group, {}) for group, name in actual
                 ):
                     raise ValueError(
@@ -766,7 +764,7 @@ class ConfigEntry(ConfigNode):
                 order = dict.fromkeys((group, name) for group, name, _, _ in changes)
                 order.update(dict.fromkeys(actual))
                 signals = [(g, n, actual[g, n]) for g, n in order if (g, n) in actual]
-            if track_fields:
+            if not use_init:
                 self._write_fields(patch)
             for group_name, field_name, old in signals:
                 new = self.effective.__dict__[group_name].__dict__.get(field_name)

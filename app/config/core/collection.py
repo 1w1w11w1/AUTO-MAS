@@ -110,6 +110,8 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
     _entry_types: dict[str, type[TEntry]] = PrivateAttr(default_factory=dict)
     # 只保留不可用摘要；原始内容留在磁盘。
     _unavailable: dict[UUID, UnavailableRecord] = PrivateAttr(default_factory=dict)
+    # 混装插件记录集合：加载失败或撤销类型时隔离进 _unavailable，保留磁盘原记录。
+    _plugin_records: bool = PrivateAttr(default=False)
     # remove 守卫（挂 live；不经工作区拷贝语义影响读路径）
     _remove_guards: list[RemoveGuard[TEntry]] = PrivateAttr(default_factory=list)
     order: list[CollectionOrderItem] = Field(default_factory=list)
@@ -160,8 +162,7 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                 )
             types_by_name[type_name] = entry_cls
         self._entry_types = types_by_name
-        if plugin_records:
-            self._patch_file = True
+        self._plugin_records = plugin_records
         if name is not None:
             if not self.is_root:
                 raise ValueError(
@@ -203,8 +204,11 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
         )
         return self
 
+    def _empty_document(self) -> dict[str, Any]:
+        return {"order": [], "data": {}}
+
     def _write_member(self, entry: TEntry, *, replace: bool = False) -> None:
-        if self.root._file_edits is None:
+        if self.root.persist_path is None:
             return
         value = entry.model_dump(
             mode="json", context=ExportContext(audience="persist", use_workspace=True)
@@ -212,12 +216,10 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
         self._stage_edit(put_member(entry.uid, type(entry).__name__, value, replace))
 
     def _remove_member(self, uid: UUID) -> None:
-        if self.root._file_edits is not None:
-            self._stage_edit(remove_member(uid))
+        self._stage_edit(remove_member(uid))
 
     def _write_order(self) -> None:
-        if self.root._file_edits is not None:
-            self._stage_edit(reorder(tuple(item.uid for item in self.effective.order)))
+        self._stage_edit(reorder(tuple(item.uid for item in self.effective.order)))
 
     async def _commit_op(self, op: StagedOp) -> None:
         if op.kind not in (
@@ -355,10 +357,11 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                     self.effective.order = [
                         item for item in self.effective.order if item.uid != uid
                     ]
-                    # 移出运行视图不代表删除记录，不能触发引用的 on_delete。
-                    if self._patch_file:
+                    # 混装插件集合移出运行视图不代表删除记录，不能触发引用的 on_delete。
+                    if self._plugin_records:
                         self.effective._unavailable[uid] = UnavailableRecord(type_name)
                     else:
+                        self._remove_member(uid)
                         await type(self).send(
                             sender=self,
                             event=CollectionChangeEvent(
@@ -741,10 +744,10 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                 errors.append(ConfigError(f"集合索引加载失败：{_error_summary(exc)}"))
                 continue
 
-            # 只有索引能唯一定位原文时，才允许跳过单条记录。复制和普通集合仍严格校验。
+            # 混装插件集合且索引唯一定位原文时隔离单条失败；复制和普通集合严格校验。
             isolated = (
                 self.effective._unavailable
-                if self._patch_file and not regenerate_uuids
+                if self._plugin_records and not regenerate_uuids
                 else None
             )
             if isolated is not None and type_name not in self.effective._entry_types:

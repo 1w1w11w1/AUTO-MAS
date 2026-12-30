@@ -22,7 +22,7 @@ from app.utils import get_logger
 from app.utils import io as _utils_io
 
 from ..errors import ConfigAggregateError, ConfigPersistenceError, ReportableError
-from .edits import Edit, FileEdits, Location
+from .edits import Edit, FileEdits, Location, replace_document
 
 logger = get_logger("配置持久化")
 trigger_logger = get_logger("配置触发器")
@@ -625,6 +625,16 @@ class ConfigManager:
             path = Path(path)
             if path.suffix.lower() not in {".yaml", ".yml"}:
                 raise ValueError(f"持久化文件必须是 .yaml / .yml: {path}")
+            if node.activation_state == NodeState.ACTIVE:
+                edits = FileEdits(path, empty=node._empty_document())
+                if path.is_file():
+                    edits.load()
+                else:
+                    initial = node.model_dump(
+                        mode="json", context=ExportContext(audience="persist")
+                    )
+                    edits.pending.append(((), replace_document(initial)))
+                node._file_edits = edits
             with self._execution_condition:
                 self._save_failures.pop(node.uid, None)
                 self._roots[node.uid] = RootRecord(node=node, path=path)
@@ -648,6 +658,7 @@ class ConfigManager:
                 if rec is not None and rec.node is node:
                     del self._roots[node.uid]
                     self._save_failures.pop(node.uid, None)
+                    node._file_edits = None
 
     def get_file(self, root: ConfigNode) -> Path | None:
         rec = self._roots.get(root.uid)
@@ -1311,26 +1322,11 @@ class ConfigManager:
                         f"（{root.persist_blocked}）"
                     )
                 continue
-            phase: Literal["export", "write"] = "export"
+            phase: Literal["export", "write"] = "write"
             try:
-                if root._patch_file:
-                    if root._file_edits is None or root._file_edits.path != record.path:
-                        raise ValueError("插件配置必须从登记的文件激活")
-                    phase = "write"
-                    changed = root._file_edits.save()
-                else:
-                    payload = await root.to_dict()
-                    if self._roots.get(root.uid) is not record:
-                        continue
-                    phase = "write"
-                    disk = (
-                        _utils_io.read_dict_file(record.path, allow_empty=True)
-                        if record.path.is_file()
-                        else None
-                    )
-                    changed = disk != payload
-                    if changed:
-                        _utils_io.write_file(record.path, payload)
+                if root._file_edits is None or root._file_edits.path != record.path:
+                    raise ValueError("持久化根未绑定有效的文件编辑状态")
+                changed = root._file_edits.save()
                 if changed and written is not None:
                     written.add(record.path.absolute())
             except Exception as exc:

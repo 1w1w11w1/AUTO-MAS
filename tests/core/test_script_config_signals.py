@@ -379,7 +379,7 @@ async def test_user_update_rollback_is_owned_by_the_editing_entry_point():
 
     with pytest.raises(ConfigAggregateError):
         await direct.update(Account.model_validate(payload))
-    assert (direct.preferences.first, direct.preferences.second) == ("new", "old")
+    assert (direct.preferences.first, direct.preferences.second) == ("old", "old")
 
     with pytest.raises(ConfigAggregateError):
         await _update_config_entry(edited, payload)

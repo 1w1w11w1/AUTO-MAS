@@ -56,8 +56,6 @@ from app.plugin.types import (
 class PluginConfig(ConfigEntry):
     """插件自有配置根；由注册项持有，API 凭注册项定位，根 UID 独立。"""
 
-    _patch_file: bool = PrivateAttr(default=True)
-
 
 class PluginRecord(ConfigEntry):
     """已安装插件注册表项：元数据 + 状态由 Manager 回写；四 Trigger 仅开闸。

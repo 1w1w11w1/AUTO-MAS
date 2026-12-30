@@ -38,11 +38,11 @@ async def test_targets_round_trip_through_setting_api(monkeypatch, tmp_path):
     assert result.code == 200, result.message
     await activate_config(setting, path)
     assert config_io.read_dict_file(path)["DesktopSession"] == {
-        "Targets": [],
         "StartOnOpen": [queue, script],
-        "QueueSessionsMigrated": False,
-        "LegacyMigrated": False,
     }
+    assert setting.DesktopSession.Targets == []
+    assert not setting.DesktopSession.QueueSessionsMigrated
+    assert not setting.DesktopSession.LegacyMigrated
 
     got = await get_scripts()
     assert got.data.model_dump(exclude_unset=True)["DesktopSession"] == {

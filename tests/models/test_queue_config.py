@@ -86,6 +86,7 @@ class QueueConfigStartupModeMigrationTest(unittest.IsolatedAsyncioTestCase):
                         "Data": data,
                     }
                 )
+                original = self.config_path.read_bytes()
                 config = QueueConfig()
                 await activate_config(config, self.config_path)
                 expected = [ids[0], ids[2]] if cycle else ids
@@ -105,19 +106,10 @@ class QueueConfigStartupModeMigrationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(config.Data.LastTimedStart.year, 2000)
                 self.assertEqual(config.Data.LastStartupTime.year, 2000)
                 self.assertIsNone(config.Cycle.LastRunAt)
-                persisted = self.read_config()
-                self.assertEqual(
-                    [item["uid"] for item in persisted["QueueItem"]["order"]], expected
-                )
-                self.assertEqual(set(persisted["QueueItem"]["data"]), set(expected))
-                self.assertEqual(persisted["Info"]["StartUpMode"], expected_mode)
-                self.assertNotIn("StartUpEnabled", persisted["Info"])
-                self.assertNotIn("LastStartTime", persisted["Data"])
                 self.assertNotIn("LastStartTime", config.Data.model_dump())
-                self.assertIn("LastTimedStart", persisted["Data"])
-                self.assertEqual(persisted["Info"]["AfterAccomplish"], "ShutdownForce")
-                self.assertEqual(persisted["Info"]["AfterAccomplishDelay"], 1)
-                # 再加载已迁移文件不应继续删除条目。
+                # 无编辑激活与刷盘保留原文件，不回写或抹除旧键。
+                self.assertEqual(self.config_path.read_bytes(), original)
+                # 再加载原文件仍按同样规则规整，不额外删除条目。
                 reloaded = QueueConfig()
                 await activate_config(reloaded, self.config_path)
                 self.assertEqual(

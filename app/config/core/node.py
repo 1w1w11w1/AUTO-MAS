@@ -24,8 +24,6 @@ from blinker import ANY, Signal
 from blinker.base import ANY_ID
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
-from app.utils import io as _utils_io
-
 from ..errors import ConfigAggregateError, DeletedNodeError
 from .edits import Edit, FileEdits
 from .manager import (
@@ -305,8 +303,6 @@ class ConfigNode(BaseModel):
         ExecutionOwner, dict[UUID | None, list[StagedOp]]
     ] = PrivateAttr(default_factory=weakref.WeakKeyDictionary)
     _commit_lock: asyncio.Lock | None = PrivateAttr(default=None)
-    # 激活出过错的节点只加载了一部分；整根写回会把没加载上的内容从盘上抹掉。
-    _patch_file: bool = PrivateAttr(default=False)
     _file_edits: FileEdits | None = PrivateAttr(default=None)
     _file_key: str | UUID | None = PrivateAttr(default=None)
     _persist_blocked: str | None = PrivateAttr(default=None)
@@ -510,8 +506,14 @@ class ConfigNode(BaseModel):
             ctx = ctx.parent
         return self
 
+    def _empty_document(self) -> dict[str, Any]:
+        return {}
+
     def _stage_edit(self, edit: Edit) -> None:
         """只记录已编码的操作，不持有业务模型。子事务按提交顺序并入父事务。"""
+        edits = self.root._file_edits
+        if edits is None:
+            return
         ctx = config_manager.current
         assert ctx is not None
         node: ConfigNode = self
@@ -524,8 +526,7 @@ class ConfigNode(BaseModel):
                 raise ValueError("旧集合需先迁移再编辑")
             path.append(node._file_key)
             node = parent
-        assert node._file_edits is not None
-        ctx.edits.append((node._file_edits, tuple(reversed(path)), edit))
+        ctx.edits.append((edits, tuple(reversed(path)), edit))
 
     def _build_workspace(self) -> None:
         ctx = config_manager.current
@@ -758,17 +759,15 @@ class ConfigNode(BaseModel):
                             node._activation = activation
                         nodes.extend(node.iter_children())
                     payload: dict[str, Any]
-                    if self._patch_file and self.persist_path is not None:
+                    if self.persist_path is not None:
                         if self._pending_payload is not None:
                             raise ValueError("payload 与 file 互斥")
-                        self._file_edits = FileEdits(self.persist_path)
+                        self._file_edits = FileEdits(
+                            self.persist_path, empty=self._empty_document()
+                        )
                         payload = self._file_edits.load()
                     elif self._pending_payload is not None:
                         payload = self._pending_payload
-                    elif self.persist_path is not None:
-                        payload = _utils_io.read_dict_file(
-                            self.persist_path, allow_empty=True
-                        )
                     else:
                         payload = self.model_dump(
                             mode="json", context=ExportContext(audience="persist")
@@ -790,6 +789,7 @@ class ConfigNode(BaseModel):
                 if owns_activation and activation is not None:
                     activation.active = False
                 if self.activation_state == NodeState.INACTIVE:
+                    self._file_edits = None
                     for node, old in previous:
                         node._activation = old
             if activate_error is not None:
@@ -980,10 +980,8 @@ class ConfigNode(BaseModel):
             raise ValueError("to_dict 仅用于已激活节点")
         if self.deleted:
             raise DeletedNodeError(self.uid)
-        return self._persist_document()
-
-    def _persist_document(self) -> dict[str, Any]:
-        if self._file_edits is not None:
+        if self.persist_path is not None:
+            assert self._file_edits is not None
             return self._file_edits.snapshot()
         return self.model_dump(
             mode="json",

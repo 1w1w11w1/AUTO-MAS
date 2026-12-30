@@ -37,6 +37,16 @@ def _target(document: MappingData, path: Location) -> MappingData:
     return document
 
 
+def replace_document(document: MappingData) -> Edit:
+    snapshot = deepcopy(document)
+
+    def apply(target: MappingData) -> None:
+        target.clear()
+        target.update(deepcopy(snapshot))
+
+    return apply
+
+
 def update_fields(patch: MappingData) -> Edit:
     def apply(record: MappingData) -> None:
         for group, values in patch.items():
@@ -87,14 +97,15 @@ def reorder(order: tuple[UUID, ...]) -> Edit:
 class FileEdits:
     """执行门内按提交顺序重放。写入失败不推进基线，也不丢弃队列。"""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, empty: MappingData | None = None) -> None:
         self.path = path
         self.pending: list[tuple[Location, Edit]] = []
         self.baseline: bytes | None = None
+        self._empty: MappingData = dict(empty or {})
 
     def _read(self) -> tuple[MappingData, bytes | None]:
         if not self.path.is_file():
-            return {}, None
+            return deepcopy(self._empty), None
         raw = self.path.read_bytes()
         return io.read_dict_file(self.path, allow_empty=True, raw=raw), sha256(
             raw

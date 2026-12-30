@@ -13,8 +13,9 @@ from .errors import (
     ConfigAggregateError,
     ConfigError,
     ConfigErrorList,
-    ConfigRemoveRejected,
+    ConfigFileConflict,
     ConfigPersistenceError,
+    ConfigRemoveRejected,
     DeletedNodeError,
 )
 from .core.manager import (
@@ -179,6 +180,7 @@ __all__ = [
     # 异常
     "ConfigError",
     "ConfigAggregateError",
+    "ConfigFileConflict",
     "ConfigRemoveRejected",
     "ConfigPersistenceError",
     "DeletedNodeError",
