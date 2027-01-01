@@ -349,13 +349,8 @@ async def abort_change(body: ChangeAbortIn) -> dict[str, object]:
 )
 async def prepare_update_exit(body: UpdateExitIn) -> OutBase:
     with _change_conflicts():
-        if ShutdownCoordinator.owner_handoff:
-            # 同一活动租约下先完成分身收尾；受管 Runtime 的无请求体 /close
-            # 之后直接采用已预检的 update_restart 意图，不再另存一份状态。
-            ChangeGate.check_update_exit(body.leaseId)
-            await ShutdownCoordinator.prepare_quit("update_restart")
-        else:
-            ChangeGate.prepare_update_exit(body.leaseId)
+        ChangeGate.check_update_exit(body.leaseId)
+        await ShutdownCoordinator.prepare_quit("update_restart")
     return OutBase()
 
 
@@ -619,6 +614,10 @@ class CloseIn(BaseModel):
     reason: ExitReason = "normal"
 
 
+def _close_response(accepted: bool) -> OutBase:
+    return OutBase() if accepted else OutBase(message="关闭流程已在进行中")
+
+
 @Commands.register("core.close", params=CloseIn)
 async def _request_close(body: CloseIn | None = None) -> OutBase:
     reason: ExitReason = body.reason if body is not None else "normal"
@@ -629,20 +628,9 @@ async def _request_close(body: CloseIn | None = None) -> OutBase:
             message="仅允许通过本地控制接口发起重启或更新退出",
         )
     try:
-        return await _close_response(reason)
+        return _close_response(await ShutdownCoordinator.request_close(reason))
     except ChangeConflict as error:
         return OutBase(code=409, status="error", message=str(error))
-
-
-async def _close_response(
-    reason: ExitReason, *, runtime_loopback: bool = False
-) -> OutBase:
-    accepted = await ShutdownCoordinator.request_close(
-        reason,
-        preserve_backend=should_preserve_backend(),
-        runtime_loopback=runtime_loopback,
-    )
-    return OutBase() if accepted else OutBase(message="关闭流程已在进行中")
 
 
 @router.post(
@@ -653,19 +641,22 @@ async def _close_response(
 )
 async def close(request: Request, body: CloseIn | None = None) -> OutBase:
     runtime_loopback = ShutdownCoordinator.owner_handoff
-    if runtime_loopback:
-        await require_local_change_client(request)
-    if body is not None and body.reason in ("restart", "update_restart"):
+    reason = body.reason if body else "normal"
+    if reason != "normal":
         await require_local_change_client(request)
         await _require_change_control_token(request)
-        # 桌面整包升级沿用 close，不改变普通关闭与既有调用方的请求模型。
-        lease_id = request.headers.get("X-Mas-Change-Lease")
-        if body.reason == "update_restart" and lease_id is not None:
-            with _change_conflicts():
-                ChangeGate.check_update_exit(lease_id)
-    reason = body.reason if body else "normal"
-    if body is None and ChangeGate.active and ChangeGate.active.update_exit_prepared:
-        # 旧 Runtime 的 stdin.shutdown 随后会发送无请求体的关闭请求。
-        reason = "update_restart"
     with _change_conflicts():
-        return await _close_response(reason, runtime_loopback=runtime_loopback)
+        if runtime_loopback and reason == "normal":
+            try:
+                await require_local_change_client(request)
+            except HTTPException:
+                # 非回环不能取消启动。无预检时仍报退出冲突，已有凭证也禁止远程提交。
+                ShutdownCoordinator.require_prepared(reason)
+                raise
+        # FastAPI 将显式 JSON null 也解析为 None，只有真正的空请求体可取消未放行的启动。
+        accepted = await ShutdownCoordinator.request_close(
+            reason,
+            runtime_loopback=runtime_loopback,
+            cancel_startup=not await request.body() and Startup.status == "pending",
+        )
+    return _close_response(accepted)

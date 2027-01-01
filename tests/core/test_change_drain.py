@@ -1096,20 +1096,3 @@ async def test_committed_change_cannot_resume(scheduler):
     with pytest.raises(ChangeConflict, match="不能撤销"):
         await ChangeGate.abort_online(owner, change.lease_id)
     assert not ChangeGate.accepting
-
-
-@pytest.mark.asyncio
-async def test_dev_close_aborts_active_change_without_source_attr(
-    scheduler, monkeypatch
-):
-    """开发端关闭收尾撤销封口时不再访问已移除的 ActiveChange.source。"""
-    from app.core.lifecycle import _ShutdownCoordinator
-
-    coordinator = _ShutdownCoordinator()
-    sealed = ChangeGate.begin("dev-owner", "wait")
-    monkeypatch.setattr(core.TaskManager, "stop_task", AsyncMock())
-    monkeypatch.setattr(core.Power, "cancel_power_task", AsyncMock())
-    monkeypatch.setattr(core.Publisher, "send", AsyncMock(return_value=True))
-    await coordinator._exit(None, False, sealed)
-    assert ChangeGate.active is None
-    assert ChangeGate.accepting

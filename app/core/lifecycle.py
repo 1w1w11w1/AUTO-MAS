@@ -22,12 +22,12 @@
 
 
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal, Optional
 from uuid import uuid4
 
-from app.core.change_drain import ActiveChange, ChangeConflict, ChangeGate
+from app.core.change_drain import ChangeConflict, ChangeGate
 from app.core.local_control_auth import control_enabled
 from app.execution_session.errors import SessionUnavailable
 from app.execution_session.lifecycle_log import (
@@ -115,8 +115,6 @@ class _ShutdownCoordinator:
         self._expire_prepared()
         if self._exit_reason is not None:
             raise ChangeConflict("exit_pending", "后端已开始退出")
-        if self._exit_task is not None and not self._exit_task.done():
-            raise ChangeConflict("close_in_progress", "后端正在清理")
         if self._prepared is not None:
             if (reason, backend_initiated, logoff_sessions, keep_sessions) != (
                 self._prepared.reason,
@@ -306,6 +304,13 @@ class _ShutdownCoordinator:
         if prepared != self._prepared:
             raise ChangeConflict("quit_not_prepared", "退出准备已经失效")
 
+    def require_prepared(self, reason: ExitReason) -> PreparedQuit:
+        self._expire_prepared()
+        prepared = self._prepared
+        if prepared is None or reason not in ("normal", prepared.reason):
+            raise ChangeConflict("quit_not_prepared", "尚未确认退出前收尾")
+        return prepared
+
     def pending_owner_quit(self) -> PreparedQuit | None:
         self._expire_prepared()
         return self._owner_intent if self.owner_handoff else None
@@ -342,7 +347,7 @@ class _ShutdownCoordinator:
                 self._send_owner_notice(prepared.reason), name="application-quit-notice"
             )
         else:
-            self._commit_prepared(prepared, notify_frontend=True)
+            self._commit_close(prepared.reason, notify_frontend=True)
 
     async def _send_owner_notice(self, reason: ExitReason) -> None:
         try:
@@ -350,108 +355,68 @@ class _ShutdownCoordinator:
         except Exception:
             logger.warning("退出展示通知未送达，等待主进程领取退出意图")
 
-    def _commit_prepared(
-        self, prepared: PreparedQuit, *, notify_frontend: bool
-    ) -> bool:
-        if self._exit_reason is None:
-            self.check_prepared(prepared)
-        trace = self._quit_trace
-        if trace is not None:
-            with use_lifecycle_trace(trace):
-                accepted = self._schedule_exit(
-                    prepared.reason, notify_frontend=notify_frontend
-                )
-            trace.emit("quit_commit", accepted=accepted)
-        else:
-            accepted = self._schedule_exit(
-                prepared.reason, notify_frontend=notify_frontend
-            )
-        if accepted:
-            self._clear_prepared()
-        return accepted
-
-    async def _standalone_exit(
-        self, reason: ExitReason, *, notify_frontend: bool
-    ) -> bool:
-        from app.core import Power
-
-        if self._exit_reason is not None:
-            return self._schedule_exit(reason, notify_frontend=notify_frontend)
-        prepared = await self.prepare_quit(
-            reason, keep_power=asyncio.current_task() is Power.power_task
-        )
-        return self._commit_prepared(prepared, notify_frontend=notify_frontend)
-
     async def request_close(
         self,
         reason: ExitReason,
         *,
-        preserve_backend: bool,
         runtime_loopback: bool = False,
+        cancel_startup: bool = False,
     ) -> bool:
-        """前端或监督器已请求关闭；留驻开发后端只清理当前业务。"""
-        if self.owner_handoff:
-            if not runtime_loopback:
-                raise ChangeConflict("quit_owner_required", "退出由桌面监督器完成")
-            self._expire_prepared()
-            if self._exit_reason is not None:
-                if reason not in ("normal", self._exit_reason):
-                    raise ChangeConflict("exit_pending", "后端已开始另一种退出操作")
-                return self._schedule_exit(self._exit_reason, notify_frontend=False)
-            prepared = self._prepared
-            if prepared is None or reason not in ("normal", prepared.reason):
-                raise ChangeConflict("quit_not_prepared", "尚未确认退出前收尾")
+        """受管退出由本机监督器提交，独立退出在此完成预检。"""
+        from app.core import Power
+
+        managed = self.owner_handoff
+        if managed and not runtime_loopback:
+            raise ChangeConflict("quit_not_prepared", "退出由桌面监督器完成")
+        if self._exit_reason is not None:
+            return self._commit_close(reason)
+        if managed:
+            # 启动失败或取消时 Runtime 直接停机，不能越过在途预检或环境变更。
+            if cancel_startup and self._prepared is None and ChangeGate.accepting:
+                return self._commit_close("normal")
+            prepared = self.require_prepared(reason)
             if prepared.backend_initiated and not self._owner_claimed:
                 raise ChangeConflict("quit_not_claimed", "桌面监督器尚未领取退出意图")
-            # 旧版 Runtime 的正常关闭没有请求体，使用已核验的退出原因。
-            return self._commit_prepared(prepared, notify_frontend=False)
-        if preserve_backend and reason != "update_restart":
+        else:
+            # 空体提交沿用升级预检的原因，仍由 prepare_quit 核对意图归属。
             self._expire_prepared()
-            if self._prepare_task is not None or self._prepared is not None:
-                raise ChangeConflict("quit_conflict", "后端正在准备退出")
-            active = ChangeGate.active
-            if active is not None and (
-                active.update_exit_prepared or active.lifecycle_committed
-            ):
-                raise ChangeConflict(
-                    "lifecycle_committed"
-                    if active.lifecycle_committed
-                    else "exit_pending",
-                    "插件已开始拆卸，不能撤销封口"
-                    if active.lifecycle_committed
-                    else "后端已进入更新退出流程",
-                )
-            return self._schedule_exit(None, notify_frontend=False)
-        return await self._standalone_exit(reason, notify_frontend=False)
+            if self._prepared is not None and reason == "normal":
+                reason = self._prepared.reason
+            prepared = await self.prepare_quit(
+                reason, keep_power=asyncio.current_task() is Power.power_task
+            )
+            # 等待同一个预检任务的其他请求可能已提交或撤销本轮。
+            if self._exit_reason is None:
+                self.check_prepared(prepared)
+        return self._commit_close(prepared.reason)
 
-    def _schedule_exit(
-        self, reason: ExitReason | None, *, notify_frontend: bool
+    def _commit_close(
+        self, reason: ExitReason, *, notify_frontend: bool = False
     ) -> bool:
         if ChangeGate.backup_in_progress:
             raise ChangeConflict("backup_in_progress", "正在备份操作数据")
-        if self._exit_reason is not None and reason != self._exit_reason:
-            if reason == "update_restart":
-                raise ChangeConflict(
-                    "exit_pending", "后端已开始退出，无法切换为更新退出。"
-                )
-            return False
-        task = self._exit_task
-        if task is not None and not task.done():
-            if self._exit_reason is None and reason is not None:
-                raise ChangeConflict(
-                    "close_in_progress", "开发后端正在清理，请稍后重试退出。"
-                )
-            return False
-        if self._exit_reason is not None and (
-            task is None or (not task.cancelled() and task.exception() is None)
-        ):
-            return False
+        if self._exit_reason is not None:
+            if reason not in ("normal", self._exit_reason):
+                raise ChangeConflict("exit_pending", "后端已开始另一种退出操作")
+            # 只允许失败或取消的收尾按原原因重试。
+            task = self._exit_task
+            if (
+                task is None
+                or not task.done()
+                or (not task.cancelled() and task.exception() is None)
+            ):
+                return False
+            reason = self._exit_reason
         self._exit_reason = reason
-        sealed = ChangeGate.active if reason is None else None
-        self._exit_task = asyncio.create_task(
-            self._exit(reason, notify_frontend, sealed), name="application-exit"
-        )
+        trace = self._quit_trace
+        with use_lifecycle_trace(trace) if trace else nullcontext():
+            self._exit_task = asyncio.create_task(
+                self._exit(reason, notify_frontend), name="application-exit"
+            )
         self._exit_task.add_done_callback(self._finished)
+        if trace:
+            trace.emit("quit_commit", accepted=True)
+        self._clear_prepared()
         return True
 
     @staticmethod
@@ -459,35 +424,16 @@ class _ShutdownCoordinator:
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.opt(exception=error).error("应用退出收尾失败")
 
-    async def _exit(
-        self,
-        reason: ExitReason | None,
-        notify_frontend: bool,
-        sealed: ActiveChange | None,
-    ) -> None:
-        from app.core import Config, Power, Publisher, TaskManager
+    async def _exit(self, reason: ExitReason, notify_frontend: bool) -> None:
+        from app.core import Config, Publisher
         from app.core.ws import protocol
 
-        if reason is None:
-            await ChangeGate.wait_session_operations()
-            await TaskManager.stop_task("ALL")
-            with suppress(RuntimeError):
-                await Power.cancel_power_task()
-            active = ChangeGate.active
-            if (
-                self._exit_reason is None
-                and sealed is not None
-                and active is not None
-                and active.lease_id == sealed.lease_id
-            ):
-                ChangeGate.abort(sealed.owner_id, lease_id=sealed.lease_id)
-        else:
-            if notify_frontend and reason != "update_restart":
-                await self._notify_frontend(reason)
-            await self.run_teardown()
+        if notify_frontend and reason != "update_restart":
+            await self._notify_frontend(reason)
+        await self.run_teardown()
         await Publisher.send(id=protocol.ID_MAIN, type=protocol.BACKEND_SHUTDOWN_READY)
         lifecycle_event("quit_teardown_ready")
-        if reason is not None and Config.server is not None:
+        if Config.server is not None:
             Config.server.should_exit = True
 
     @staticmethod

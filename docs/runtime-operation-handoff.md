@@ -142,7 +142,8 @@
 
 ### 3.3 对接已合入 T03（`#2438` / PR `#2459`）
 
-- **受控关闭契约（路径 A 与路径 B 统一）**：凡已封口 `ChangeGate`（`ownerId = "operation:<operationId>"`）并需要 `update_restart` 语义的受控重启（无论在线插件批次还是整包升级），均由 Electron 携带控制令牌（`X-Mas-Desktop-Session`）向 Python 发送 `POST /api/core/close {"reason":"update_restart"}`，随后通过 Runtime `stdin shutdown` 确认进程树退出与刷盘。
+- 在线插件批次和整包升级完成封口、排空后，Electron 携 `X-Mas-Desktop-Session` 和当前 `leaseId` 调用 `POST /api/core/change-drain/prepare-update-exit`。后端完成预检并保存 `PreparedQuit("update_restart")`。随后 Electron 发出 `stdin.shutdown`，Runtime 通过本机回环发送空体 `POST /api/core/close` 提交退出，并等待刷盘和进程树退出。
+- 启动失败或取消时，只有自动业务仍在等待放行（`Startup.status == "pending"`）、无活动变更且未开始退出预检，Runtime 才能用回环空体 `/close` 直接按 `normal` 收尾。业务一经放行就必须先预检。
 - **启动交接环境变量**：
   - `AUTO_MAS_OPERATION_ID`：当前 26 位 ULID；
   - `AUTO_MAS_START_REASON`：严格限定为 T03 `app/core/lifecycle.py` 已冻结的 3 项枚举 **`"normal" | "restart" | "update_restart"`**（严禁注入未定义字面量导致启动校验失败）；

@@ -35,7 +35,6 @@ class ActiveChange:
     owner_id: str
     policy: ChangePolicy
     lease_id: str = field(default_factory=lambda: str(uuid4()))
-    update_exit_prepared: bool = False
     lifecycle_committed: bool = False
 
 
@@ -195,11 +194,7 @@ class _ChangeGate:
     def _check_exit(self) -> None:
         from app.core import ShutdownCoordinator
 
-        if (
-            self._quitting
-            or ShutdownCoordinator.exit_reason is not None
-            or (self.active and self.active.update_exit_prepared)
-        ):
+        if self._quitting or ShutdownCoordinator.exit_reason is not None:
             raise ChangeConflict("exit_pending", "后端已开始退出")
 
     def _owned(self, owner_id: str) -> ActiveChange:
@@ -294,21 +289,13 @@ class _ChangeGate:
             self.backup_in_progress = False
 
     def check_update_exit(self, lease_id: str) -> None:
-        """同名操作重新封口也会更换租约；校验后立即锁存退出原因。"""
+        """同名操作重新封口也会更换租约；校验后由退出协调器锁存更新退出凭证。"""
         self._check_exit()
         current = self.active
         if current is None or current.lease_id != lease_id:
             raise ChangeConflict("change_in_progress", "本轮升级的封口已失效")
         if self._stop_task is not None or self._stop_error is not None:
             raise ChangeConflict("change_not_drained", "停止在途任务尚未成功")
-
-    def prepare_update_exit(self, lease_id: str) -> None:
-        """只预留已排空租约的退出原因；启动 teardown 的仍是 Runtime 的 /close。"""
-        self.check_update_exit(lease_id)
-        if not self.is_drained:
-            raise ChangeConflict("change_not_drained", "仍有任务正在执行或收尾")
-        assert self.active is not None
-        self._active = replace(self.active, update_exit_prepared=True)
 
     def commit_lifecycle(self, owner_id: str, lease_id: str) -> None:
         """一旦授权执行，当前实例只能受控退出，禁止恢复接单。"""
