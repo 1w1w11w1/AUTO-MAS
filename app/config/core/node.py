@@ -781,6 +781,8 @@ class ConfigNode(BaseModel):
                         nodes.extend(node.iter_children())
                     if self._pending_payload is not None:
                         payload: dict[str, Any] = self._pending_payload
+                    elif getattr(self, "_record_store", None) is not None:
+                        payload = self.load_from_record_store()  # type: ignore[attr-defined]
                     elif self.persist_path is not None:
                         payload = _utils_io.read_dict_file(
                             self.persist_path, allow_empty=True

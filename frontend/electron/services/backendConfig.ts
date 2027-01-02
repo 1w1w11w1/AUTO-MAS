@@ -31,12 +31,66 @@ function legacyDocument(value: unknown): unknown {
   return result
 }
 
-/** YAML 优先；只有首次升级前允许读取旧 JSON。解析错误由调用方处理。 */
+const RECORD_BUCKET_BY_YAML: Record<string, string> = {
+  'scripts.yaml': 'scripts',
+  'plans.yaml': 'plans',
+  'games.yaml': 'games',
+  'plugin_tools.yaml': 'tools',
+}
+
+/** 从一记录一文件目录（`<bucket>/<uid>.json` + `order.json`）只读组装 `{ order, data }`。 */
+export function readRecordCollectionStrict(
+  dataRoot: string,
+  bucket: string
+): { order: Array<{ uid: string; type: string }>; data: Record<string, unknown> } | undefined {
+  const configDir = path.join(dataRoot, 'config')
+  const colDir = path.join(configDir, bucket)
+  if (!fs.existsSync(colDir) || !fs.statSync(colDir).isDirectory()) return undefined
+  const onDisk = new Set(
+    fs
+      .readdirSync(colDir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => name.slice(0, -5))
+  )
+  const orderPath = path.join(configDir, 'order.json')
+  let storedOrder: string[] = []
+  if (fs.existsSync(orderPath)) {
+    const rawOrder: unknown = JSON.parse(fs.readFileSync(orderPath, 'utf8'))
+    if (typeof rawOrder === 'object' && rawOrder !== null) {
+      const list = (rawOrder as Record<string, unknown>)[bucket]
+      if (Array.isArray(list)) storedOrder = list.map(item => String(item))
+    }
+  }
+  const ordered = storedOrder.filter(uid => onDisk.has(uid))
+  const seen = new Set(ordered)
+  for (const uid of [...onDisk].sort()) {
+    if (!seen.has(uid)) ordered.push(uid)
+  }
+  const order: Array<{ uid: string; type: string }> = []
+  const data: Record<string, unknown> = {}
+  for (const uid of ordered) {
+    const raw: unknown = JSON.parse(fs.readFileSync(path.join(colDir, `${uid}.json`), 'utf8'))
+    if (typeof raw !== 'object' || raw === null) throw new Error(`记录顶层必须为对象: ${bucket}/${uid}`)
+    const rec = raw as Record<string, unknown>
+    const recUid = typeof rec.uid === 'string' ? rec.uid : uid
+    const recType = typeof rec.type_name === 'string' ? rec.type_name : ''
+    order.push({ uid: recUid, type: recType })
+    data[recUid] = typeof rec.data === 'object' && rec.data !== null ? rec.data : {}
+  }
+  return { order, data }
+}
+
+/** 单记录目录优先，其次 YAML；只有首次升级前允许读取旧 JSON。解析错误由调用方处理。 */
 export function readBackendDocumentStrict(
   dataRoot: string,
   yamlName: string,
   legacyName?: string
 ): unknown {
+  const bucket = RECORD_BUCKET_BY_YAML[yamlName]
+  if (bucket) {
+    const collection = readRecordCollectionStrict(dataRoot, bucket)
+    if (collection !== undefined) return collection
+  }
   const configDir = path.join(dataRoot, 'config')
   const yamlPath = path.join(configDir, yamlName)
   if (fs.existsSync(yamlPath)) return parse(fs.readFileSync(yamlPath, 'utf8')) as unknown

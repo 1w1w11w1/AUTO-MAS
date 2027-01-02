@@ -1373,8 +1373,26 @@ def read_catalog_display_from_file(catalog_path: Path) -> list[CatalogDisplayRec
     return out
 
 
+_RECORD_COLLECTION_BY_YAML: dict[str, Literal["scripts", "plans", "games", "tools"]] = {
+    "scripts.yaml": "scripts",
+    "plans.yaml": "plans",
+    "games.yaml": "games",
+    "plugin_tools.yaml": "tools",
+}
+
+
 def _read_dict_doc(config_dir: Path, *filenames: str) -> dict[str, Any]:
     for filename in filenames:
+        bucket = _RECORD_COLLECTION_BY_YAML.get(filename)
+        if bucket is not None and (config_dir / bucket).is_dir():
+            from app.core.config.record_store import RecordStore, RecordStoreError
+
+            try:
+                return RecordStore(config_dir).load_collection_dict(bucket)
+            except (OSError, ValueError, RecordStoreError) as exc:
+                raise SolverInputError(
+                    "CORRUPT_CONFIG", f"无法读取记录目录 {bucket}"
+                ) from exc
         path = config_dir / filename
         try:
             raw = path.read_text(encoding="utf-8-sig")

@@ -198,6 +198,33 @@ class RecordStore:
         ordered.extend(sorted(on_disk - set(ordered)))
         return ordered
 
+    def has_collection_dir(self, collection: CollectionName) -> bool:
+        """集合是否已切换为一记录一文件目录布局。"""
+        col_dir = self.root / collection
+        return col_dir.is_dir()
+
+    def load_collection_dict(self, collection: CollectionName) -> dict[str, Any]:
+        """只读组装 ``{order, data}`` 视图，供求解输入、诊断等旁路读取方复用。"""
+        order: list[dict[str, str]] = []
+        data: dict[str, Any] = {}
+        for uid_str in self.list_uids(collection):
+            raw = json.loads(
+                self.record_path(collection, uid_str).read_text(encoding="utf-8")
+            )
+            if not isinstance(raw, dict):
+                raise RecordStoreError(f"记录顶层必须为对象: {collection}/{uid_str}")
+            order.append(
+                {
+                    "uid": str(raw.get("uid", uid_str)),
+                    "type": str(raw.get("type_name", "")),
+                }
+            )
+            payload = raw.get("data")
+            data[str(raw.get("uid", uid_str))] = (
+                payload if isinstance(payload, dict) else {}
+            )
+        return {"order": order, "data": data}
+
     def read_order(self) -> dict[str, list[str]]:
         if not self.order_path.is_file():
             return {}

@@ -8,6 +8,7 @@ Entry 类型表：构造时由 ``entry_types`` / ``_default_entry_types`` 灌入
 
 from __future__ import annotations
 
+import json
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
@@ -25,6 +26,8 @@ from pydantic import (
 )
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
+from app.utils import get_logger
+
 from ..errors import ConfigAggregateError, ConfigError, DeletedNodeError
 from ..signals import CollectionAddArguments, CollectionChangeEvent
 from ..task_fields import _check_task_access, _under_task_writes
@@ -32,6 +35,8 @@ from .manager import TransactionContext, config_manager, execution_owner
 from .node import ConfigNode, ExportContext, NodeState, _ActivationState
 from .remote import DeferredInput, commit_receipt
 from .staging import StagedOp, StageKind
+
+logger = get_logger("配置集合")
 
 if TYPE_CHECKING:
     from .entry import ConfigEntry
@@ -100,6 +105,13 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
     _entry_types: dict[str, type[TEntry]] = PrivateAttr(default_factory=dict)
     # remove 守卫（挂 live；不经工作区拷贝语义影响读路径）
     _remove_guards: list[RemoveGuard[TEntry]] = PrivateAttr(default_factory=list)
+    _record_store: Any | None = PrivateAttr(default=None)
+    _record_collection: str | None = PrivateAttr(default=None)
+    _record_migrations: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _unavailable_records: dict[UUID, str] = PrivateAttr(default_factory=dict)
+    _record_removed_uids: set[UUID] = PrivateAttr(default_factory=set)
+    _record_merged_order: list[str] | None = PrivateAttr(default=None)
+    _record_type_to_plugin: dict[str, str] = PrivateAttr(default_factory=dict)
     order: list[CollectionOrderItem] = Field(default_factory=list)
     data: dict[UUID, TEntry] = Field(default_factory=dict)
 
@@ -285,6 +297,13 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                         kind="remove", collection=self, uid=op.uid, entry=entry
                     ),
                 )
+                if self._record_store is not None:
+                    self._record_removed_uids.add(op.uid)
+                    if self._record_merged_order is not None:
+                        uid_s = str(op.uid)
+                        self._record_merged_order = [
+                            item for item in self._record_merged_order if item != uid_s
+                        ]
             case StageKind.COLLECTION_SET_ORDER:
                 assert op.order is not None
                 old_order = self.effective.order
@@ -294,6 +313,8 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                 by_uid = {item.uid: item for item in old_order}
                 new_order = [by_uid[uid] for uid in op.order]
                 self.effective.order = new_order
+                if self._record_store is not None:
+                    self._apply_record_visible_order([str(uid) for uid in op.order])
                 await type(self).send(
                     sender=self,
                     event=CollectionChangeEvent(
@@ -611,6 +632,141 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
             return remote.query(self, "types")
         return dict(self._read_view()._entry_types)
 
+    @property
+    def unavailable_records(self) -> dict[UUID, str]:
+        """缺席或暂不可用记录的只读快照（``uid -> type_name``）。"""
+        return dict(self._unavailable_records)
+
+    def attach_record_store(
+        self,
+        store: Any,
+        collection: str,
+        *,
+        migrations: dict[str, Any] | None = None,
+        type_to_plugin: dict[str, str] | None = None,
+    ) -> None:
+        """将本集合的持久化后端切换为一记录一文件 ``RecordStore``。"""
+        self._record_store = store
+        self._record_collection = collection
+        self._record_migrations = dict(migrations or {})
+        self._record_type_to_plugin = dict(type_to_plugin or {})
+
+    def _apply_record_visible_order(self, visible_uids: list[str]) -> None:
+        """在提交排序的当下合并可见顺序，确保随后删除某项再 flush 也不丢失相对位次。"""
+        store = self._record_store
+        col = self._record_collection
+        assert store is not None and col is not None
+        base = (
+            list(self._record_merged_order)
+            if self._record_merged_order is not None
+            else list(store.list_uids(col))
+        )
+        visible_set = set(visible_uids)
+        for uid_s in visible_uids:
+            if uid_s not in base:
+                base.append(uid_s)
+        reordered = iter(visible_uids)
+        self._record_merged_order = [
+            next(reordered) if uid_s in visible_set else uid_s for uid_s in base
+        ]
+
+    def load_from_record_store(self) -> dict[str, Any]:
+        """从 ``RecordStore`` 组装 ``{order, data}``；仅对可用类型执行对应迁移。"""
+        store = self._record_store
+        col = self._record_collection
+        assert store is not None and col is not None
+        order: list[dict[str, str]] = []
+        data: dict[str, Any] = {}
+        self._unavailable_records = {}
+        self._record_merged_order = list(store.list_uids(col))
+        registered = self._entry_types
+        for uid_str in store.list_uids(col):
+            raw_path = store.record_path(col, uid_str)
+            preview = json.loads(raw_path.read_text(encoding="utf-8"))
+            type_name = str(preview.get("type_name", ""))
+            if type_name not in registered:
+                # 停用/缺席插件记录：不反序列化、不执行迁移、不触碰原文件。
+                self._unavailable_records[UUID(uid_str)] = type_name
+                continue
+            pipe = self._record_migrations.get(type_name)
+            try:
+                env = store.read_record(col, uid_str, pipeline=pipe)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"跳过暂不可用记录 {col}/{uid_str} ({type_name}): {exc}")
+                self._unavailable_records[UUID(uid_str)] = type_name
+                continue
+            order.append({"uid": env.uid, "type": env.type_name})
+            data[env.uid] = env.data
+        return {"order": order, "data": data}
+
+    async def save_to_record_store(self) -> list[Path]:
+        """仅写回内容有变化的活动记录与显式删除项；缺席记录文件字节零触碰。"""
+        store = self._record_store
+        col = self._record_collection
+        assert store is not None and col is not None
+        written: list[Path] = []
+        ctx = ExportContext(audience="persist")
+
+        for uid in list(self._record_removed_uids):
+            path = store.record_path(col, str(uid))
+            if store.delete_record(col, str(uid)):
+                written.append(path)
+        self._record_removed_uids.clear()
+
+        visible_uids: list[str] = []
+        for item in self.order:
+            entry = self.data.get(item.uid)
+            if entry is None or entry.deleted:
+                continue
+            uid_s = str(item.uid)
+            visible_uids.append(uid_s)
+            dumped = entry.model_dump(mode="json", context=ctx)
+            pipe = self._record_migrations.get(item.type)
+            target_version = pipe.target if pipe is not None else 1
+            path = store.record_path(col, uid_s)
+            if path.is_file():
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if (
+                    existing.get("data") == dumped
+                    and existing.get("type_name") == item.type
+                    and existing.get("schema_version") == target_version
+                ):
+                    continue
+                plugin_id = str(
+                    existing.get("plugin_id")
+                    or self._record_type_to_plugin.get(item.type, "")
+                )
+            else:
+                plugin_id = self._record_type_to_plugin.get(item.type, "")
+            store.write_record(
+                col,
+                uid_s,
+                plugin_id=plugin_id,
+                type_name=item.type,
+                data=dumped,
+                schema_version=target_version,
+            )
+            written.append(path)
+
+        before_order = store.read_order().get(col, [])
+        if self._record_merged_order is not None:
+            final_order = list(self._record_merged_order)
+            for uid_s in visible_uids:
+                if uid_s not in final_order:
+                    final_order.append(uid_s)
+            if final_order != before_order:
+                from app.core.config.record_store import _atomic_write_json
+
+                all_orders = store.read_order()
+                all_orders[col] = final_order
+                _atomic_write_json(store.order_path, all_orders)
+                written.append(store.order_path)
+        elif visible_uids:
+            after_order = store.set_visible_order(col, visible_uids)
+            if after_order != before_order:
+                written.append(store.order_path)
+        return written
+
     def register_initial_type(self, entry_cls: type[TEntry]) -> None:
         """激活前登记插件类型，按类名替换冷态声明。"""
         if self.activation_state != NodeState.INACTIVE:
@@ -828,6 +984,12 @@ class ConfigCollection(ConfigNode, Generic[TEntry]):
                     )
                 member_uid = uid
                 type_name = item["type"]
+                if (
+                    self._record_store is not None
+                    and type_name not in self.effective._entry_types
+                ):
+                    self._unavailable_records[uid] = type_name
+                    continue
                 if uid in seen:
                     raise ValueError(f"集合索引重复使用 UID: {uid}")
                 seen.add(uid)

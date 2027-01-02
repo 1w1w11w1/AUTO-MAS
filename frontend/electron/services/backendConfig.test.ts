@@ -87,4 +87,38 @@ describe('配置升级前后的 Electron 文件读取', () => {
     write('Config.json', JSON.stringify({ Function: { IfEnableTelemetry: false } }))
     expect(readBackendDocument(root, 'setting.yaml', 'Config.json')).toBeUndefined()
   })
+
+  it('存在单记录目录时优先按 order.json 与 <uid>.json 组装集合视图', () => {
+    fs.mkdirSync(path.join(root, 'config', 'scripts'))
+    write('order.json', JSON.stringify({ scripts: ['uid-b', 'uid-a'] }))
+    write(
+      'scripts/uid-a.json',
+      JSON.stringify({
+        schema_version: 1,
+        uid: 'uid-a',
+        type_name: 'MaaConfig',
+        data: { Info: { Name: '方舟' } },
+      })
+    )
+    write(
+      'scripts/uid-b.json',
+      JSON.stringify({
+        schema_version: 1,
+        uid: 'uid-b',
+        type_name: 'GenshinConfig',
+        data: { Info: { Name: '原神' } },
+      })
+    )
+    write('scripts.yaml', 'order: []\ndata: {}\n')
+    expect(readBackendDocument(root, 'scripts.yaml', 'ScriptConfig.json')).toEqual({
+      order: [
+        { uid: 'uid-b', type: 'GenshinConfig' },
+        { uid: 'uid-a', type: 'MaaConfig' },
+      ],
+      data: {
+        'uid-b': { Info: { Name: '原神' } },
+        'uid-a': { Info: { Name: '方舟' } },
+      },
+    })
+  })
 })

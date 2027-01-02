@@ -338,6 +338,11 @@ class _PluginManager:
                 .get("lifecycle", {})
                 .get("disabled", [])
             )
+            from app.core.config.record_store import RecordStore
+
+            record_store = RecordStore(Config.config_path)
+            if record_store.plugins_path.is_file():
+                self._batch_disabled.update(record_store.disabled_plugin_ids())
             # 现有配置仍依赖旧声明时，须在导入前确认升级就绪；否则中止并保留原配置。
             # 低于下限的专项连同其他缺包一并列进缺包清单，修复页一次拿到全部插件。
             below: list[tuple[PluginRecord, PluginPrecheckError]] = []
